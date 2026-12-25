@@ -1,0 +1,1245 @@
+// 云上老兵·家宽 Windows 原型 v0.1
+// 双模式骨架：免费连接(VPNGate+WARP前置) / 服务器配对(五协议+切出口)
+// UI 内嵌网页 + 本地API + 系统托盘；内核 mihomo/usque 子进程
+package main
+
+import (
+	"context"
+	_ "embed"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"fyne.io/systray"
+)
+
+//go:embed ui.html
+var uiHTML string
+
+//go:embed icon.ico
+var iconICO []byte
+
+//go:embed icon.png
+var iconPNG []byte
+
+const version = "0.6.1"
+const listen = "127.0.0.1:18089"
+
+type State struct {
+	mu             sync.Mutex
+	Connected      bool
+	Mode           string // free / server
+	ExitIP         string
+	Country        string
+	Since          time.Time
+	Opts           Options
+	Proxies        []Proxy
+	SubURL         string
+	Servers        []SavedServer
+	Active         int
+	Tab            string
+	Selected       string
+	SelectedGroup  string
+	FreeSelectedIP string           // 用户点选的免费节点 IP (v0.4.7 点行切换)
+	FreeCurrentIP  string           // 当前已连上的免费节点 IP (列表高亮)
+	FreeLastIP     string           // 上次连通的免费节点 IP (一键连接优先试，提速)
+	FreeBlacklist  map[string]int64 // AUTH 台黑名单 ip|阶段 -> 过期 unix (v0.4.8)
+	GroupFilter    string           // all / 分组 ID (v0.3.4 分组筛选)
+	ListOpen       map[string]bool  // 列表折叠状态 free/exit/grp:<id> (v0.5.1 记住上次)
+	TunEffective   bool             // 虚拟网卡已回读生效 (v0.5.6，不靠勾选自证)
+	TunDetail      string           // 生效/未生效明说 (v0.5.6)
+}
+
+var st = &State{Opts: Options{TUN: false, SysProxy: true, ChinaDirect: true, KillSwitch: true, WarpFront: true}, Tab: "free", GroupFilter: "all"}
+var kernel = NewKernel()
+
+// 测速取消管理 (v0.3.5)：新测速取消旧测速，连接取消测速 (连接优先)
+var latMu sync.Mutex
+var latCancel context.CancelFunc
+
+func newLatencyCtx() context.Context {
+	latMu.Lock()
+	defer latMu.Unlock()
+	if latCancel != nil {
+		latCancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	latCancel = cancel
+	return ctx
+}
+
+func cancelLatency() {
+	latMu.Lock()
+	defer latMu.Unlock()
+	if latCancel != nil {
+		latCancel()
+		latCancel = nil
+	}
+	kernel.stop("probe")
+}
+
+func jsonOut(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	json.NewEncoder(w).Encode(v)
+}
+
+type nodeRow struct {
+	Name, Type, Server string
+	Port               int
+	GroupID, GroupName string
+	Kind               string
+	DirectWarn         bool // 服务器直连：出口是服务器IP，不是家宽 (v0.3.10 列表标红)
+}
+
+func rowsOf(kind string, proxies []Proxy) []nodeRow {
+	rows := []nodeRow{}
+	for _, p := range proxies {
+		rows = append(rows, nodeRow{Name: p.Name, Type: p.Type, Server: p.Server, Port: p.Port,
+			Kind: kind, DirectWarn: serverDirectExit(kind, p)})
+	}
+	return rows
+}
+
+// groupsPayload 分组清单下发前端 (组名/类型/节点行)，订阅链接本身不下发；
+// 调用方须持有 st.mu。配对组与导入组分开标 kind，前端分两排标签。
+func groupsPayload() []map[string]any {
+	normalizeGroupsLocked()
+	out := []map[string]any{}
+	for i, g := range st.Servers {
+		rows := []nodeRow{}
+		for _, px := range g.Proxies {
+			rows = append(rows, nodeRow{Name: px.Name, Type: px.Type, Server: px.Server,
+				Port: px.Port, GroupID: g.ID, GroupName: g.displayName(), Kind: g.kind(),
+				DirectWarn: serverDirectExit(g.kind(), px)})
+		}
+		out = append(out, map[string]any{
+			"id": g.ID, "name": g.displayName(), "kind": g.kind(), "domain": g.Domain,
+			"count": len(g.Proxies), "active": i == st.Active, "rows": rows, "updatable": g.updatable(),
+		})
+	}
+	return out
+}
+
+// scopedNode 带分组归属的节点 (跨组同名节点靠 GroupID 区分)
+type scopedNode struct {
+	GroupIndex int
+	Group      SavedServer
+	Proxy      Proxy
+}
+
+// scopedNodesLocked 按筛选取节点：filter=all 取全部组，否则只取该组；调用方须持有 st.mu
+func scopedNodesLocked(filter string) []scopedNode {
+	normalizeGroupsLocked()
+	out := []scopedNode{}
+	for i, g := range st.Servers {
+		if filter != "" && filter != "all" && g.ID != filter {
+			continue
+		}
+		for _, px := range g.Proxies {
+			out = append(out, scopedNode{GroupIndex: i, Group: g, Proxy: px})
+		}
+	}
+	return out
+}
+
+func latencyKey(groupID, name string) string { return groupID + "|" + name }
+
+// uniqueScopedProxies 跨组拼 mihomo 配置时节点重名加组名后缀，返回与 nodes 一一对应的副本
+func uniqueScopedProxies(nodes []scopedNode) []Proxy {
+	count := map[string]int{}
+	for _, n := range nodes {
+		count[n.Proxy.Name]++
+	}
+	used := map[string]int{}
+	out := make([]Proxy, len(nodes))
+	for i, n := range nodes {
+		px := n.Proxy
+		if count[px.Name] > 1 {
+			px.Name = px.Name + " · " + n.Group.displayName()
+		}
+		used[px.Name]++
+		if used[px.Name] > 1 {
+			px.Name = fmt.Sprintf("%s (%d)", px.Name, used[px.Name])
+		}
+		out[i] = px
+	}
+	return out
+}
+
+// apiStatus 同时下发持久化恢复数据 (开关/上次Tab/全部分组+节点行/筛选)，
+// 关网页再打开不用二次填链接；订阅链接本身不下发前端。
+func apiStatus(w http.ResponseWriter, r *http.Request) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	groups := groupsPayload()
+	total := 0
+	for _, g := range st.Servers {
+		total += len(g.Proxies)
+	}
+	domain, activeKind := "", ""
+	if len(st.Servers) > 0 && st.Active < len(st.Servers) {
+		domain = st.Servers[st.Active].displayName()
+		activeKind = st.Servers[st.Active].kind()
+	}
+	jobRun, jobMode, jobGen := jobSnapshot()
+	jsonOut(w, map[string]any{
+		"version": version, "connected": st.Connected, "mode": st.Mode,
+		"job_running": jobRun, "job_mode": jobMode, "job_gen": jobGen,
+		"exit_ip": st.ExitIP, "country": st.Country, "opts": st.Opts,
+		"admin": isAdmin(), "tun_effective": st.TunEffective, "tun_detail": st.TunDetail,
+		"kernels": kernel.Available(),
+		"proxies": total,
+		"tab":     st.Tab, "selected": st.Selected, "selected_group": st.SelectedGroup,
+		"free_selected": st.FreeSelectedIP, "free_current": st.FreeCurrentIP, "free_last": st.FreeLastIP,
+		"groups": groups, "servers": groups, "domain": domain,
+		"filter": st.GroupFilter, "list_open": st.ListOpen,
+		"rows": rowsOf(activeKind, st.Proxies),
+	})
+}
+
+// apiPrefs 开关/Tab 变更即落盘
+func apiPrefs(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Tab         string
+		Opts        *Options
+		GroupFilter string
+		ListOpen    map[string]bool
+	}
+	json.NewDecoder(r.Body).Decode(&req)
+	st.mu.Lock()
+	tabChanged := req.Tab != "" && req.Tab != st.Tab
+	if req.Tab != "" {
+		st.Tab = req.Tab
+	}
+	if req.GroupFilter != "" {
+		st.GroupFilter = req.GroupFilter
+		if idx := groupIndexLocked(req.GroupFilter); idx >= 0 {
+			st.Active = idx
+			st.Proxies, st.SubURL = st.Servers[idx].Proxies, st.Servers[idx].SubURL
+		}
+	}
+	optsChanged := false
+	if req.Opts != nil {
+		nu := normalizeOptions(*req.Opts)
+		// v0.5.9：已连接时改虚拟网卡/系统代理/国内直连/断线保护，
+		// 旧会话不会自动变——真机勾了全局、旧系统代理会话还在跑，
+		// curl 出口仍本机。改开关即断开，逼重新连接，不留假全局。
+		optsChanged = st.Connected && (nu.TUN != st.Opts.TUN || nu.SysProxy != st.Opts.SysProxy ||
+			nu.ChinaDirect != st.Opts.ChinaDirect || nu.KillSwitch != st.Opts.KillSwitch)
+		st.Opts = nu
+	}
+	if len(req.ListOpen) > 0 {
+		if st.ListOpen == nil {
+			st.ListOpen = map[string]bool{}
+		}
+		for k, v := range req.ListOpen {
+			st.ListOpen[k] = v
+		}
+	}
+	normalized := st.Opts
+	st.mu.Unlock()
+	disconnected := false
+	if optsChanged {
+		kernel.StopAll()
+		st.mu.Lock()
+		st.Connected, st.ExitIP, st.Country, st.Mode = false, "", "", ""
+		st.TunEffective, st.TunDetail = false, ""
+		st.FreeCurrentIP = ""
+		st.mu.Unlock()
+		disconnected = true
+	}
+	// 切页隔离 (v0.3.9)：切到别的模式页，旧模式的连接任务取消，
+	// 不能在后台继续跑、改状态、串日志 (免费连不通切服务器真机混乱)
+	cancelled := tabChanged && jobCancelIfMode(req.Tab)
+	saveState()
+	warn := ""
+	if req.Opts != nil && req.Opts.TUN && req.Opts.SysProxy {
+		warn = "虚拟网卡与系统代理只能选一个，已按系统代理保存（虚拟网卡未生效）"
+	}
+	if disconnected {
+		warn = "设置已改，已自动断开旧连接——点大圆按钮重新连接后新设置才生效（不这样旧会话会假装全局）"
+	}
+	jsonOut(w, map[string]any{"ok": true, "cancelled_other": cancelled, "disconnected": disconnected, "opts": normalized, "admin": isAdmin(), "warning": warn})
+}
+
+// apiSelectServer 切换分组 (筛选标签点选，持久化)；Index 兼容旧调用，ID 优先
+func apiSelectServer(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Index int
+		ID    string
+	}
+	json.NewDecoder(r.Body).Decode(&req)
+	st.mu.Lock()
+	idx := req.Index
+	if req.ID != "" {
+		idx = groupIndexLocked(req.ID)
+	}
+	if idx < 0 || idx >= len(st.Servers) {
+		st.mu.Unlock()
+		jsonOut(w, map[string]any{"ok": false, "error": "分组不存在"})
+		return
+	}
+	st.Active = idx
+	st.GroupFilter = st.Servers[idx].ID
+	cur := st.Servers[idx]
+	st.Proxies, st.SubURL = cur.Proxies, cur.SubURL
+	groups := groupsPayload()
+	st.mu.Unlock()
+	saveState()
+	jsonOut(w, map[string]any{"ok": true, "domain": cur.displayName(), "groups": groups,
+		"filter": cur.ID, "rows": rowsOf(cur.kind(), cur.Proxies)})
+}
+
+// apiRenameGroup 改组名 (订阅名不好认时自己改，刷新订阅不覆盖)
+func apiRenameGroup(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID   string
+		Name string
+	}
+	json.NewDecoder(r.Body).Decode(&req)
+	if !renameGroup(req.ID, req.Name) {
+		jsonOut(w, map[string]any{"ok": false, "error": "组名不能为空，也别太长（40字以内）"})
+		return
+	}
+	saveState()
+	st.mu.Lock()
+	groups := groupsPayload()
+	filter := st.GroupFilter
+	st.mu.Unlock()
+	jsonOut(w, map[string]any{"ok": true, "groups": groups, "filter": filter})
+}
+
+// apiDeleteGroup 删除一整组 (v0.5.3 设置页管理)：删的正是已连组先断开，
+// 不留死隧道；删完筛选/选中已在 deleteGroup 里修正。
+func apiDeleteGroup(w http.ResponseWriter, r *http.Request) {
+	var req struct{ ID string }
+	json.NewDecoder(r.Body).Decode(&req)
+	st.mu.Lock()
+	wasConnected := st.Connected && st.Mode == "server" && st.SelectedGroup == req.ID
+	st.mu.Unlock()
+	if wasConnected {
+		jobCancel()
+		cancelLatency()
+		kernel.StopAll()
+		setSystemProxy(false)
+		st.mu.Lock()
+		st.Connected, st.ExitIP, st.Country, st.Mode = false, "", "", ""
+		st.mu.Unlock()
+	}
+	if !deleteGroup(req.ID) {
+		jsonOut(w, map[string]any{"ok": false, "error": "这一组已经不在了，刷新看看"})
+		return
+	}
+	saveState()
+	st.mu.Lock()
+	groups, filter := groupsPayload(), st.GroupFilter
+	st.mu.Unlock()
+	jsonOut(w, map[string]any{"ok": true, "groups": groups, "filter": filter, "disconnected": wasConnected})
+}
+
+// apiUpdateGroup 编辑一整组 (v0.5.3)：改名 + 改链接重拉。
+// Text 空 = 只改名；Text 非空 = 按新链接重新导入、原地替换该组 (ID 不变)，
+// 拉取失败旧组原样保留，不会改一半把节点改没。
+func apiUpdateGroup(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID   string
+		Name string
+		Text string
+	}
+	json.NewDecoder(r.Body).Decode(&req)
+	if strings.TrimSpace(req.Text) == "" {
+		if !renameGroup(req.ID, req.Name) {
+			jsonOut(w, map[string]any{"ok": false, "error": "组名不能为空，也别太长（40字以内）"})
+			return
+		}
+		saveState()
+		st.mu.Lock()
+		groups, filter := groupsPayload(), st.GroupFilter
+		st.mu.Unlock()
+		jsonOut(w, map[string]any{"ok": true, "groups": groups, "filter": filter})
+		return
+	}
+	res, err := importText(req.Text)
+	if err != nil {
+		jsonOut(w, map[string]any{"ok": false, "error": "新链接没拉成，旧组没动：" + err.Error(), "skipped": res.Skipped})
+		return
+	}
+	if !replaceGroupInPlace(req.ID, req.Name, res) {
+		jsonOut(w, map[string]any{"ok": false, "error": "这一组已经不在了，刷新看看"})
+		return
+	}
+	saveState()
+	st.mu.Lock()
+	groups, filter := groupsPayload(), st.GroupFilter
+	idx := groupIndexLocked(req.ID)
+	name := ""
+	if idx >= 0 {
+		name = st.Servers[idx].displayName()
+	}
+	st.mu.Unlock()
+	jsonOut(w, map[string]any{"ok": true, "groups": groups, "filter": filter,
+		"name": name, "count": len(res.Proxies), "skipped": res.Skipped})
+}
+
+// 更新订阅串行锁 (v0.5.4)：连点/全部更新不并发拉同一组
+var refreshMu sync.Mutex
+
+type refreshResult struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	OK       bool   `json:"ok"`
+	Count    int    `json:"count,omitempty"`
+	OldCount int    `json:"old_count,omitempty"`
+	Skipped  int    `json:"skipped,omitempty"`
+	Error    string `json:"error,omitempty"`
+}
+
+// refreshOneGroup 按组里存的订阅链接重拉一遍 (v0.5.4)：
+// 成功原地换节点 (组名/筛选/折叠保留)，失败旧节点原样保留并明说原因。
+func refreshOneGroup(id string) refreshResult {
+	st.mu.Lock()
+	idx := groupIndexLocked(id)
+	if idx < 0 {
+		st.mu.Unlock()
+		return refreshResult{ID: id, Error: "这一组已经不在了，刷新页面看看"}
+	}
+	g := st.Servers[idx]
+	st.mu.Unlock()
+	res := refreshResult{ID: id, Name: g.displayName(), OldCount: len(g.Proxies)}
+	if !g.updatable() {
+		res.Error = "这一组是单节点链接导入的，没有订阅可更新；链接换了去设置页「编辑」粘新链接"
+		return res
+	}
+	// 严格按订阅拉 (v0.5.4)：不能走 importText 的 http 代理兜底，
+	// 否则订阅服务器挂了会把订阅地址本身当 1 个 http 节点误替换全组
+	body, header, ferr := fetchSubscription(g.SubURL)
+	var imp importResult
+	var err error
+	if ferr != nil {
+		err = ferr
+	} else {
+		proxies, skipped := parseAnySubscription(body)
+		if len(proxies) == 0 {
+			err = fmt.Errorf("订阅里没认出节点")
+			imp.Skipped = skipped
+		} else {
+			u, _ := url.Parse(g.SubURL)
+			kind, label := "import", subscriptionName(header, u.Host)
+			if subLinkRe.MatchString(g.SubURL) {
+				kind, label = "panel", u.Host
+			}
+			imp = importResult{Label: label, Kind: kind, Domain: u.Host,
+				Stored: g.SubURL, Proxies: proxies, Skipped: skipped}
+		}
+	}
+	if err != nil {
+		res.Error = "更新失败，旧节点保留没动：" + err.Error()
+		res.Skipped = imp.Skipped
+		return res
+	}
+	old, ok := refreshGroupInPlace(id, imp)
+	if !ok {
+		res.Error = "这一组已经不在了，刷新页面看看"
+		return res
+	}
+	res.OK, res.Count, res.OldCount, res.Skipped = true, len(imp.Proxies), old, imp.Skipped
+	return res
+}
+
+// apiRefreshSubscription 更新订阅 (v0.5.4)：ID 非空更新单组，ID 空更新全部可更新组。
+// 单节点导入组在全部更新时跳过并在结果里明说，不算失败堵住其他组。
+func apiRefreshSubscription(w http.ResponseWriter, r *http.Request) {
+	var req struct{ ID string }
+	json.NewDecoder(r.Body).Decode(&req)
+	refreshMu.Lock()
+	defer refreshMu.Unlock()
+	var results []refreshResult
+	if req.ID != "" {
+		results = []refreshResult{refreshOneGroup(req.ID)}
+	} else {
+		st.mu.Lock()
+		ids := []string{}
+		for _, g := range st.Servers {
+			ids = append(ids, g.ID)
+		}
+		st.mu.Unlock()
+		if len(ids) == 0 {
+			jsonOut(w, map[string]any{"ok": false, "error": "还没有组，先去设置页配对或导入"})
+			return
+		}
+		for _, id := range ids {
+			results = append(results, refreshOneGroup(id))
+		}
+	}
+	anyOK := false
+	for _, x := range results {
+		if x.OK {
+			anyOK = true
+		}
+	}
+	if anyOK {
+		saveState()
+	}
+	st.mu.Lock()
+	groups, filter := groupsPayload(), st.GroupFilter
+	st.mu.Unlock()
+	jsonOut(w, map[string]any{"ok": anyOK, "results": results, "groups": groups, "filter": filter})
+}
+
+func apiNodes(w http.ResponseWriter, r *http.Request) {
+	force := r.URL.Query().Get("refresh") == "1"
+	nodes, src, err := fetchNodesForce(force)
+	if err != nil {
+		jsonOut(w, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	total := len(nodes)
+	if len(nodes) > 30 {
+		nodes = nodes[:30]
+	}
+	st.mu.Lock()
+	cur, sel, last := st.FreeCurrentIP, st.FreeSelectedIP, st.FreeLastIP
+	st.mu.Unlock()
+	jsonOut(w, map[string]any{"ok": true, "source": src, "count": total, "nodes": nodes,
+		"free_current": cur, "free_selected": sel, "free_last": last})
+}
+
+// apiFreeLatency 本地直连探测可见免费节点到节点端口的 TCP 延时
+// (仅供参考：正式连接经 WARP 前置，直连探测不通不代表连不上)
+func apiFreeLatency(w http.ResponseWriter, r *http.Request) {
+	var req struct{ IPs []string }
+	json.NewDecoder(r.Body).Decode(&req)
+	nodes, _, err := fetchNodes()
+	if err != nil {
+		jsonOut(w, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	byIP := map[string]Node{}
+	for _, n := range nodes {
+		byIP[n.IP] = n
+	}
+	want := req.IPs
+	if len(want) > 30 {
+		want = want[:30]
+	}
+	out := map[string]int64{}
+	var mu sync.Mutex
+	sem := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	for _, ip := range want {
+		n, ok := byIP[ip]
+		if !ok {
+			continue
+		}
+		wg.Add(1)
+		go func(n Node) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			ms := probeFreeNodeTCP(n)
+			mu.Lock()
+			out[n.IP] = ms
+			mu.Unlock()
+		}(n)
+	}
+	wg.Wait()
+	jsonOut(w, map[string]any{"ok": true, "latency": out})
+}
+
+// apiPair 统一导入入口：自家面板订阅链接 / 通用订阅链接 / 单节点链接都粘这里。
+// 每次导入自成一组 (组名取订阅名或域名)，配对组与导入组分开，不挤一坨。
+func apiPair(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		URL  string
+		Text string
+	}
+	json.NewDecoder(r.Body).Decode(&req)
+	text := req.Text
+	if text == "" {
+		text = req.URL
+	}
+	res, err := importText(text)
+	if err != nil {
+		jsonOut(w, map[string]any{"ok": false, "error": err.Error(), "skipped": res.Skipped})
+		return
+	}
+	idx := upsertGroup(res.Label, res.Kind, res.Domain, res.Stored, res.Proxies)
+	saveState() // 导入即落盘，关网页/重启不用二次填链接
+	st.mu.Lock()
+	groups := groupsPayload()
+	g := st.Servers[idx]
+	st.mu.Unlock()
+	jsonOut(w, map[string]any{"ok": true, "count": len(res.Proxies), "skipped": res.Skipped,
+		"rows": rowsOf(res.Kind, res.Proxies), "domain": g.displayName(), "name": g.displayName(),
+		"kind": g.kind(), "group_id": g.ID, "groups": groups, "filter": g.ID})
+}
+
+type connectReq struct {
+	Mode          string
+	Selected      string
+	SelectedGroup string
+	FreeIP        string // 点选的免费节点 IP，空=一键自动选
+	GroupFilter   string
+	Opts          Options
+}
+
+// apiConnect 只启动后台任务立刻返回 (v0.3.7)：进度走 /api/progress 轮询，
+// 取消走 /api/cancel-connect。以前同步等全流程，真机表现为卡住不动。
+func apiConnect(w http.ResponseWriter, r *http.Request) {
+	var req connectReq
+	json.NewDecoder(r.Body).Decode(&req)
+	timeout := 120 * time.Second
+	if req.Mode == "free" {
+		timeout = 300 * time.Second // 免费全流程上限5分钟，两阶段10台能试完
+	}
+	// 新连接取代旧连接 (v0.3.9)：旧任务先取消等退干净再启动，
+	// 不再报「正在连接中」把用户堵在旧模式里
+	jobSupersede(req.Mode, timeout, func(ctx context.Context, logf, stagef func(string, ...any)) map[string]any {
+		return runConnect(ctx, logf, stagef, req)
+	})
+	_, _, gen := jobSnapshot()
+	jsonOut(w, map[string]any{"ok": true, "started": true, "gen": gen, "mode": req.Mode})
+}
+
+func runConnect(ctx context.Context, logf, stagef func(string, ...any), req connectReq) map[string]any {
+	st.mu.Lock()
+	req.Opts = normalizeOptions(req.Opts)
+	st.Opts = req.Opts
+	st.Tab = req.Mode
+	if req.Selected != "" {
+		st.Selected = req.Selected
+		st.SelectedGroup = req.SelectedGroup
+	}
+	if req.Mode == "free" && req.FreeIP != "" {
+		st.FreeSelectedIP = req.FreeIP
+	}
+	freePick, freeLast := st.FreeSelectedIP, st.FreeLastIP
+	if req.Mode == "free" && req.FreeIP == "" {
+		freePick = "" // 一键连接不沿用旧点选，自动选 (上次连通优先)
+	}
+	if req.GroupFilter != "" {
+		st.GroupFilter = req.GroupFilter
+	}
+	filter := st.GroupFilter
+	scope := scopedNodesLocked(filter)
+	// 新连接开始 = 旧连接即将被停 (StopAll)，状态先清，
+	// 不能出现「页面在免费、状态卡还挂着服务器已连接」的串台
+	st.Connected, st.ExitIP, st.Country = false, "", ""
+	st.TunEffective, st.TunDetail = false, ""
+	st.FreeCurrentIP = ""
+	st.mu.Unlock()
+	cancelLatency() // 连接优先：先停测速，不让测速占满网络/内核
+	saveState()
+	var notes []string
+	kernel.StopAll()
+	if req.Mode != "free" {
+		kernel.cleanupResidualKernels() // 残留 openvpn/mihomo 占着网卡先清 (v0.4.3)
+	}
+	if req.Mode == "free" {
+		// 免费直连要建 wintun 网卡，非管理员提前明说，不等一轮超时
+		if !isAdmin() {
+			logf("❌ 不是管理员运行，建不了虚拟网卡")
+			return map[string]any{"ok": false,
+				"error": "免费连接是全局模式，要建虚拟网卡：请关掉本程序，右键图标选「以管理员身份运行」再点一键连接",
+				"notes": notes}
+		}
+		// 并行准备 (v0.4.7 提速)：拉清单 / WARP 注册探活 / 清残留+网卡
+		// 确认+DNS 预置三条线同时跑，不再串行叠加 (真机串行约 26 秒，
+		// 其中清单+WARP 约 6 秒、网卡确认 4 秒全在关键路径上)
+		stagef("【准备】拉清单、连 WARP 前置、备虚拟网卡，三件事同时进行…")
+		type nodesRes struct {
+			nodes []Node
+			src   string
+			err   error
+		}
+		nodesCh := make(chan nodesRes, 1)
+		go func() {
+			ns, src, err := fetchNodesCtx(ctx)
+			nodesCh <- nodesRes{ns, src, err}
+		}()
+		warpCh := make(chan error, 1)
+		go func() { warpCh <- kernel.StartWarp(ctx, logf) }()
+		prepCh := make(chan struct{}, 1)
+		go func() {
+			kernel.cleanupResidualKernels()
+			// 网卡确认+DNS 预置提前做，试节点时 ensure 直接命中缓存
+			if _, err := kernel.ensureDedicatedAdapter(ctx, 1); err != nil {
+				logf("⚠️ 虚拟网卡预备没成（%v），连节点时再试", err)
+			}
+			prepCh <- struct{}{}
+		}()
+		nr := <-nodesCh
+		nodes, src, err := nr.nodes, nr.src, nr.err
+		if err != nil || len(nodes) == 0 {
+			<-warpCh
+			<-prepCh
+			return map[string]any{"ok": false, "error": "免费节点清单拉取失败：" + fmt.Sprint(err)}
+		}
+		// 节点预选 (v0.4.8)：点选/上次连通排第一，其次 443 端口节点
+		// (WARP 连非 443 全超时，真机实锤)，同 /24 打散，近期
+		// AUTH_FAILED 的黑名单台沉底。上次连通记录有无都明说，
+		// 方便核查优先是否真生效 (v0.4.7 那轮 167 排第一但 AUTH 了)
+		nodes, pickFound := orderFreeNodesBL(nodes, freePick, freeLast, freeBlacklistIPs())
+		n443 := 0
+		for _, n := range nodes {
+			if n.Port == 443 {
+				n443++
+			}
+		}
+		if freePick != "" && pickFound {
+			logf("清单拉到 %d 台（来源 %s，其中 443 端口 %d 台），你点选的节点 %s 排第一试，不通自动换台", len(nodes), src, n443, freePick)
+		} else if freePick != "" {
+			logf("清单拉到 %d 台（来源 %s，其中 443 端口 %d 台），点选的节点 %s 已不在清单里，改自动选（443 优先）", len(nodes), src, n443, freePick)
+		} else if freeLast != "" && pickFound {
+			logf("清单拉到 %d 台（来源 %s，其中 443 端口 %d 台），上次连通的节点 %s 排第一试，其余 443 优先", len(nodes), src, n443, freeLast)
+		} else if freeLast != "" {
+			logf("清单拉到 %d 台（来源 %s，其中 443 端口 %d 台），上次连通的节点 %s 已不在清单里，按 443 优先试", len(nodes), src, n443, freeLast)
+		} else {
+			logf("清单拉到 %d 台（来源 %s，其中 443 端口 %d 台），无上次连通记录，按 443 优先、同网段打散试", len(nodes), src, n443)
+		}
+		// 两阶段：WARP前置优先，整阶段不通回退直连再试一轮 (安卓版同口径；
+		// v0.3.1 只试 WARP 一条路，WARP 挂了免费连接必挂)
+		phases := []bool{false}
+		warpErr := <-warpCh
+		<-prepCh
+		if ctx.Err() != nil {
+			return map[string]any{"ok": false, "error": "已取消或超时"}
+		}
+		if warpErr == nil {
+			phases = []bool{true, false}
+			notes = append(notes, "WARP前置已通（出口探活 warp=on）")
+			logf("✅ WARP 前置已通，开始逐台连免费家宽节点")
+		} else {
+			notes = append(notes, "WARP前置未通（"+warpErr.Error()+"），回退直连")
+			logf("⚠️ WARP 前置没通（%v），改直连试", warpErr)
+		}
+		var lastErr error
+		for _, warp := range phases {
+			// 候选数 (v0.4.8)：旧版每阶段只试 5 台，非 443 占名额
+			// 白等超时后真候选没剩几台。443 优先后扩大到 WARP 10 台、
+			// 直连 8 台；快失败 (AUTH/超时约 8 秒) 下总时长仍在
+			// 5 分钟全流程上限内
+			maxTry := 8
+			if warp {
+				maxTry = 10
+				stagef("【阶段1/2·WARP前置】经本地转发器走 WARP 连免费节点，443 端口优先，每台8秒无进展换台（共试%d台）", maxTry)
+			} else if len(phases) > 1 {
+				stagef("【阶段2/2·直连回退】WARP 阶段没通，改直连免费节点（无 WARP 前置，openvpn 直连节点IP是正常的），443 优先（共试%d台）", maxTry)
+				kernel.appendLog("openvpn", "===== WARP 阶段结束，进入直连回退阶段：以下 openvpn 直连节点 IP 是正常的 =====")
+			} else {
+				stagef("【直连】WARP 前置没通，直接连免费节点（openvpn 直连节点IP是正常的），443 优先（共试%d台）", maxTry)
+			}
+			// 黑名单跳过：近期同阶段 AUTH_FAILED 的台本轮不重试；
+			// 但跳完候选不足 3 台时忽略黑名单，别把自己堵死；
+			// 用户点选的台永远试 (他明确要这台)
+			avail := 0
+			for _, n := range nodes {
+				if n.ProtoTCP {
+					st.mu.Lock()
+					bl := freeBlacklistedLocked(n.IP, warp, time.Now())
+					st.mu.Unlock()
+					if !bl || n.IP == freePick {
+						avail++
+					}
+				}
+			}
+			honorBL := avail >= 3
+			if !honorBL && len(freeBlacklistIPs()) > 0 {
+				logf("黑名单跳过后候选不足 3 台，本阶段忽略黑名单照常试")
+			}
+			tried := 0
+			for _, n := range nodes {
+				if tried >= maxTry {
+					break
+				}
+				cfgBytes, err := base64.StdEncoding.DecodeString(n.OpenVPNConfigB64)
+				if err != nil || !strings.Contains(string(cfgBytes), "proto tcp") {
+					continue
+				}
+				if honorBL && n.IP != freePick {
+					st.mu.Lock()
+					bl := freeBlacklistedLocked(n.IP, warp, time.Now())
+					st.mu.Unlock()
+					if bl {
+						logf("⏭ 跳过 %s %s：近期本阶段认证失败（AUTH_FAILED），黑名单 30 分钟内不重试", n.CountryShort, n.IP)
+						continue
+					}
+				}
+				if ctx.Err() != nil {
+					return map[string]any{"ok": false, "error": "已取消或超时"}
+				}
+				tried++
+				pickTag := ""
+				if freePick != "" && n.IP == freePick {
+					pickTag = "·你点选的"
+				}
+				var label string
+				if warp {
+					label = fmt.Sprintf("阶段1/2·WARP前置 第%d/%d台%s %s%s %s:%d", tried, maxTry, pickTag, flagEmoji(n.CountryShort), n.CountryShort, n.IP, n.Port)
+					stagef("【%s】评分%d ping%dms，经本地转发器走 WARP（socks 127.0.0.1:%d）连，等隧道起来…",
+						label, n.Score, n.Ping, kernel.WarpPort())
+				} else if len(phases) > 1 {
+					label = fmt.Sprintf("阶段2/2·直连回退 第%d/%d台%s %s%s %s:%d", tried, maxTry, pickTag, flagEmoji(n.CountryShort), n.CountryShort, n.IP, n.Port)
+					stagef("【%s】评分%d ping%dms，直连（无 WARP 前置），等隧道起来…", label, n.Score, n.Ping)
+				} else {
+					label = fmt.Sprintf("直连 第%d/%d台%s %s%s %s:%d", tried, maxTry, pickTag, flagEmoji(n.CountryShort), n.CountryShort, n.IP, n.Port)
+					stagef("【%s】评分%d ping%dms，直连（无 WARP 前置），等隧道起来…", label, n.Score, n.Ping)
+				}
+				if err := kernel.StartOpenVPN(ctx, string(cfgBytes), warp, label); err != nil {
+					lastErr = err
+					if strings.Contains(err.Error(), "AUTH_FAILED") {
+						blacklistFreeNode(n.IP, warp)
+						logf("✗ 这台没连上：%v，已记黑名单 30 分钟（同阶段跳过），换下一台", err)
+					} else {
+						logf("✗ 这台没连上：%v，换下一台", err)
+					}
+					kernel.stop("openvpn")
+					continue
+				}
+				logf("隧道起来了，验数据面出口是不是真家宽 IP（不通快速换台，不报假通）…")
+				// 数据面验活 (v0.4.8)：Initialization 不等于通——真机
+				// 直连台 init 后 ping-restart 数据面死。出口探活与
+				// 日志死讯 (ping-restart/abort) 并行看，谁先判死谁算，
+				// 不等探活两轮耗满才换台
+				exit, perr := kernel.probeExitFast(ctx)
+				if perr != nil {
+					lastErr = fmt.Errorf("节点 %s 隧道起来但出口不通：%v", n.CountryShort, perr)
+					logf("✗ 出口验活不通：%v，换下一台", perr)
+					kernel.stop("openvpn")
+					continue
+				}
+				st.mu.Lock()
+				st.Connected, st.Mode, st.Since, st.Country, st.ExitIP = true, "free", time.Now(), n.CountryShort, exit["ip"]
+				st.FreeCurrentIP, st.FreeLastIP = n.IP, n.IP
+				st.TunEffective, st.TunDetail = true, "免费连接虚拟网卡已生效（全局模式，出口已回读）"
+				st.mu.Unlock()
+				saveState()
+				via := "直连"
+				if warp {
+					via = "WARP前置"
+				}
+				notes = append(notes, "已连免费节点 "+n.CountryShort+"（"+via+"，全局模式）")
+				stagef("✅ 已连上：%s%s 出口 %s（%s）", flagEmoji(n.CountryShort), n.CountryShort, exit["ip"], via)
+				return map[string]any{"ok": true, "notes": notes, "exit_ip": exit["ip"], "country": n.CountryShort, "free_ip": n.IP}
+			}
+			if warp {
+				notes = append(notes, "WARP前置阶段换台未通，回退直连再试")
+				logf("WARP 阶段换了 %d 台都没通，停 WARP 改直连", tried)
+				kernel.stop("usque")
+			}
+		}
+		stagef("❌ 免费节点都试完了没通（WARP 与直连两阶段都试过），看下面转发器记录和 openvpn/usque 日志")
+		return map[string]any{"ok": false,
+			"error": fmt.Sprint(lastErr) + "；转发器记录（WARP段成败）：" + kernel.forwarderLines(10) +
+				"；usque日志：" + kernel.logTail("usque"),
+			"notes": notes}
+	}
+	if req.Opts.TUN && !isAdmin() {
+		return map[string]any{"ok": false,
+			"error": "虚拟网卡（全局模式）要管理员权限：请关掉本程序右键以管理员身份运行，或取消勾选虚拟网卡改用系统代理"}
+	}
+	if len(scope) == 0 {
+		return map[string]any{"ok": false, "error": "先粘贴订阅链接或节点链接导入"}
+	}
+	stagef("【服务器】开始连接（筛选范围 %d 个）…", len(scope))
+	// 候选顺序：手动点行只试该行 (按分组+节点名定位，跨组同名不串)；
+	// 一键连接在当前筛选范围 (所有/某一组) 内按握手整圈排序逐个试 (安卓口径)
+	uniq := uniqueScopedProxies(scope)
+	var candIdx []int
+	if req.Selected != "" {
+		for i, n := range scope {
+			if n.Proxy.Name == req.Selected && (req.SelectedGroup == "" || n.Group.ID == req.SelectedGroup) {
+				candIdx = []int{i}
+				break
+			}
+		}
+	}
+	if len(candIdx) == 0 {
+		// 几百节点不全测：只测前 40 个选最快 (配对组在前)，限并发 8
+		measureSet := uniq
+		if len(measureSet) > 40 {
+			measureSet = measureSet[:40]
+		}
+		logf("先测速选最快（只测前 %d 个，限并发）…", len(measureSet))
+		lat := measureLatency(ctx, measureSet)
+		ranked := rankByHandshake(measureSet, lat)
+		pos := map[string]int{}
+		for i, px := range uniq {
+			pos[px.Name] = i
+		}
+		for _, px := range ranked {
+			candIdx = append(candIdx, pos[px.Name])
+		}
+		if len(candIdx) > 8 { // 一键最多试 8 个最快的，不让用户干等整组
+			candIdx = candIdx[:8]
+		}
+		if len(candIdx) > 0 {
+			first := scope[candIdx[0]]
+			hs := lat[uniq[candIdx[0]].Name].Handshake
+			if hs >= 0 {
+				notes = append(notes, fmt.Sprintf("自动选最快 %s · %s（握手整圈 %dms）",
+					first.Group.displayName(), first.Proxy.Name, hs))
+			} else {
+				notes = append(notes, "自动选 "+first.Group.displayName()+" · "+first.Proxy.Name+"（测速没测成，逐个试连）")
+			}
+		}
+	}
+	var lastErr error
+	for _, ci := range candIdx {
+		if ctx.Err() != nil {
+			kernel.StopAll()
+			return map[string]any{"ok": false, "error": "已取消或超时"}
+		}
+		cand := scope[ci]
+		stagef("【服务器】试连 %s · %s …", cand.Group.displayName(), cand.Proxy.Name)
+		if serverDirectExit(cand.Group.kind(), cand.Proxy) {
+			logf("⚠️ 这条是服务器直连：出口是服务器IP，不是家宽。想要家宽出口，断开后手动点带「家宽」字样的节点")
+		}
+		ordered := []Proxy{uniq[ci]}
+		for i, px := range uniq {
+			if i != ci {
+				ordered = append(ordered, px)
+			}
+		}
+		if req.Opts.TUN && !isAdmin() {
+			return map[string]any{"ok": false,
+				"error": "虚拟网卡（全局模式）要管理员权限：请关掉本程序，右键图标选「以管理员身份运行」再连接；或改用系统代理（只管浏览器）",
+				"notes": notes}
+		}
+		yaml := mihomoYAML(ordered, req.Opts)
+		if err := kernel.StartMihomo(ctx, yaml); err != nil {
+			lastErr = err
+			logf("✗ 内核没起来：%v，换下一个", err)
+			continue
+		}
+		tunDetail := "系统代理模式（虚拟网卡未启用，只管读系统代理的软件）"
+		if req.Opts.TUN {
+			detail, verr := verifyTunEffective(ctx, logf)
+			if verr != nil {
+				kernel.StopAll()
+				return map[string]any{"ok": false,
+					"error": "虚拟网卡没真生效，已停下不报假通：" + verr.Error() + "。请确认以管理员运行、没有别的 VPN 占网卡后重试，或改用系统代理",
+					"notes": notes}
+			}
+			tunDetail = detail
+			notes = append(notes, "✅ "+detail)
+			logf("✅ %s", detail)
+		}
+		if req.Opts.SysProxy && !req.Opts.TUN {
+			setSystemProxy(true)
+		}
+		// 验活：经代理回读出口，通了才算已连接
+		logf("内核起来了，验出口…")
+		exit, err := probeViaProxy(ctx)
+		if err != nil {
+			lastErr = fmt.Errorf("%s · %s 出口不通：%v", cand.Group.displayName(), cand.Proxy.Name, err)
+			logf("✗ 出口不通，换下一个")
+			kernel.StopAll()
+			continue
+		}
+		if req.Opts.TUN {
+			// 数据面闸门 (v0.5.9)：网卡/路由回读过不等于流量真走，
+			// 真机 curl 出口仍本机就是这么漏的。发不读系统代理的
+			// 请求查出口，必须与代理出口一致才报已连接；路由刚
+			// 接管时给几秒 settle 重试，对不上停下明说不报假通。
+			logf("验全局：发不读系统代理的请求查出口（命令行/游戏同理），须与代理出口一致…")
+			var direct map[string]string
+			var derr error
+			for i := 0; i < 4; i++ {
+				direct, derr = probeDirect(ctx)
+				if derr == nil && direct["ip"] == exit["ip"] {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					kernel.StopAll()
+					return map[string]any{"ok": false, "error": "已取消或超时"}
+				case <-time.After(2 * time.Second):
+				}
+			}
+			if derr != nil || direct["ip"] != exit["ip"] {
+				dip := "没查到"
+				if derr == nil {
+					dip = direct["ip"]
+				} else {
+					dip += "（" + derr.Error() + "）"
+				}
+				kernel.StopAll()
+				return map[string]any{"ok": false,
+					"error": fmt.Sprintf("全局没真生效，已停下不报假通：浏览器（经代理）出口 %s，但不读系统代理的请求出口 %s，说明流量绕过了虚拟网卡。请确认以管理员运行、关掉别的 VPN 后重连；还不行点问题反馈发日志，或改用系统代理", exit["ip"], dip),
+					"notes": notes}
+			}
+			logf("✅ 全局验活通过：不读系统代理的请求出口也是 %s，所有软件都走当前节点（任意节点都可全局，不只家宽）", direct["ip"])
+			notes = append(notes, "✅ 全局验活通过：不读系统代理的请求出口也是 "+direct["ip"])
+		}
+		if req.Opts.SysProxy && !req.Opts.TUN {
+			notes = append(notes, "系统代理已开（浏览器走当前节点）")
+		}
+		st.mu.Lock()
+		st.Connected, st.Mode, st.Since, st.ExitIP, st.Country = true, req.Mode, time.Now(), exit["ip"], exit["loc"]
+		st.Selected, st.SelectedGroup = cand.Proxy.Name, cand.Group.ID
+		st.Active = cand.GroupIndex
+		st.Proxies, st.SubURL = cand.Group.Proxies, cand.Group.SubURL
+		st.TunEffective, st.TunDetail = req.Opts.TUN, tunDetail
+		st.mu.Unlock()
+		saveState()
+		stagef("✅ 已连上：%s 出口 %s（%s）", cand.Proxy.Name, exit["ip"], tunDetail)
+		return map[string]any{"ok": true, "notes": notes, "exit_ip": exit["ip"],
+			"country": exit["loc"], "selected": cand.Proxy.Name, "selected_group": cand.Group.ID}
+	}
+	logf("❌ 候选节点都试完了没通")
+	return map[string]any{"ok": false,
+		"error": fmt.Sprint(lastErr) + "；日志：" + kernel.logTail("mihomo"),
+		"notes": notes}
+}
+
+// apiLatency 按当前筛选范围测速，结果按「分组ID|节点名」回，前端逐行对号
+func apiLatency(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		GroupFilter string
+		Keys        []string // 只测页面上看得见的行 (分组ID|节点名)，几百节点不全测
+		All         bool     // 一键测速 (v0.5.1)：当前筛选范围全部节点真连接测
+		Stream      bool     // 流式回填 (v0.5.2)：SSE 逐个推，通一个显示一个
+	}
+	json.NewDecoder(r.Body).Decode(&req)
+	st.mu.Lock()
+	filter := req.GroupFilter
+	if filter == "" {
+		filter = st.GroupFilter
+	}
+	scope := scopedNodesLocked(filter)
+	st.mu.Unlock()
+	if len(req.Keys) > 0 {
+		want := map[string]bool{}
+		for _, k := range req.Keys {
+			want[k] = true
+		}
+		filtered := scope[:0]
+		for _, n := range scope {
+			if want[latencyKey(n.Group.ID, n.Proxy.Name)] {
+				filtered = append(filtered, n)
+			}
+		}
+		scope = filtered
+	}
+	capN := 60
+	if req.All {
+		capN = 500 // 一键测速放宽，并发仍限8不打满
+	}
+	if len(scope) > capN {
+		scope = scope[:capN]
+	}
+	uniq := uniqueScopedProxies(scope)
+	keyOf := map[string]string{} // uniq 节点名 -> 前端 key (分组ID|节点名)
+	for i, n := range scope {
+		keyOf[uniq[i].Name] = latencyKey(n.Group.ID, n.Proxy.Name)
+	}
+	if req.Stream {
+		// SSE 流式 (v0.5.2)：测完一个推一个，前端逐行回填+进度计数，
+		// 不等几百个全测完 (v2rayN 习惯)。最后一帧 done 带汇总。
+		fl, _ := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		var mu sync.Mutex
+		done, okN := 0, 0
+		send := func(v any) {
+			mu.Lock()
+			defer mu.Unlock()
+			b, _ := json.Marshal(v)
+			fmt.Fprintf(w, "data: %s\n\n", b)
+			if fl != nil {
+				fl.Flush()
+			}
+		}
+		measureLatencyStream(newLatencyCtx(), uniq, func(name string, r latencyResult) {
+			mu.Lock()
+			done++
+			if r.Handshake >= 0 {
+				okN++
+			}
+			d, ok := done, okN
+			mu.Unlock()
+			send(map[string]any{"key": keyOf[name], "result": r,
+				"done": d, "total": len(scope), "ok_count": ok})
+		})
+		mu.Lock()
+		d, ok := done, okN
+		mu.Unlock()
+		send(map[string]any{"finished": true, "tested": d, "total": len(scope), "ok_count": ok})
+		return
+	}
+	lat := measureLatency(newLatencyCtx(), uniq)
+	out := map[string]latencyResult{}
+	for i, n := range scope {
+		out[latencyKey(n.Group.ID, n.Proxy.Name)] = lat[uniq[i].Name]
+	}
+	okN := 0
+	for _, v := range out {
+		if v.Handshake >= 0 {
+			okN++
+		}
+	}
+	jsonOut(w, map[string]any{"ok": true, "latency": out, "tested": len(out), "ok_count": okN})
+}
+
+// apiElevate 勾虚拟网卡但非管理员时一键提权重启 (v0.5.6)：
+// 旧版勾选只是存开关，不弹 UAC、连接时才报错或被互斥静默关掉。
+func apiElevate(w http.ResponseWriter, r *http.Request) {
+	if isAdmin() {
+		jsonOut(w, map[string]any{"ok": true, "admin": true, "detail": "已经是管理员运行，虚拟网卡连接后生效"})
+		return
+	}
+	jobCancel()
+	cancelLatency()
+	kernel.StopAll()
+	setSystemProxy(false)
+	saveState()
+	if err := relaunchElevated(); err != nil {
+		jsonOut(w, map[string]any{"ok": false, "admin": false,
+			"error": "提权没成（" + err.Error() + "）：请关掉本程序，右键图标选「以管理员身份运行」"})
+		return
+	}
+	jsonOut(w, map[string]any{"ok": true, "admin": false, "restarting": true,
+		"detail": "已弹管理员确认，确认后程序以管理员重启，页面稍等自动恢复"})
+	go func() {
+		time.Sleep(900 * time.Millisecond)
+		os.Exit(0)
+	}()
+}
+
+func apiDisconnect(w http.ResponseWriter, r *http.Request) {
+	// v0.5.0 断开全清：取消任务→杀全部内核(含残留)→清路由→关系统代理
+	// →状态清零回读。旧版只杀进程，def1 路由残留=断开不管用。
+	jobCancel()
+	cancelLatency()
+	kernel.StopAll() // 内含残留清理+路由清理+关系统代理
+	setSystemProxy(false)
+	st.mu.Lock()
+	st.Connected, st.ExitIP, st.Country, st.Mode = false, "", "", ""
+	st.FreeCurrentIP = ""
+	st.TunEffective, st.TunDetail = false, ""
+	st.mu.Unlock()
+	job.logfFor(job.gen)("⏹ 已断开：内核进程/虚拟网卡路由/系统代理全清，状态未连接")
+	jsonOut(w, map[string]any{"ok": true, "connected": false,
+		"detail": "✅ 已断开：内核/路由/系统代理已清，现在是直连"})
+}
+
+func apiUpdate(w http.ResponseWriter, r *http.Request) {
+	resp, err := http.Get("https://api.github.com/repos/zjh012600/laobing-homeip-app/releases/latest")
+	if err != nil {
+		jsonOut(w, map[string]any{"ok": false})
+		return
+	}
+	defer resp.Body.Close()
+	var rel struct {
+		TagName string `json:"tag_name"`
+	}
+	json.NewDecoder(resp.Body).Decode(&rel)
+	jsonOut(w, map[string]any{"ok": true, "latest": rel.TagName, "current": version})
+}
+
+func openBrowser() {
+	url := "http://" + listen
+	switch runtime.GOOS {
+	case "windows":
+		exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
+	case "darwin":
+		exec.Command("open", url).Start()
+	default:
+		exec.Command("xdg-open", url).Start()
+	}
+}
+
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		io.WriteString(w, uiHTML)
+	})
+	mux.HandleFunc("/icon.png", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		w.Write(iconPNG)
+	})
+	loadState() // 恢复配对服务器/节点/开关/上次Tab
+	mux.HandleFunc("/api/status", apiStatus)
+	mux.HandleFunc("/api/prefs", apiPrefs)
+	mux.HandleFunc("/api/select-server", apiSelectServer)
+	mux.HandleFunc("/api/rename-group", apiRenameGroup)
+	mux.HandleFunc("/api/delete-group", apiDeleteGroup)
+	mux.HandleFunc("/api/update-group", apiUpdateGroup)
+	mux.HandleFunc("/api/refresh-subscription", apiRefreshSubscription)
+	mux.HandleFunc("/api/nodes", apiNodes)
+	mux.HandleFunc("/api/free-latency", apiFreeLatency)
+	mux.HandleFunc("/api/pair", apiPair)
+	mux.HandleFunc("/api/connect", apiConnect)
+	mux.HandleFunc("/api/latency", apiLatency)
+	mux.HandleFunc("/api/disconnect", apiDisconnect)
+	mux.HandleFunc("/api/elevate", apiElevate)
+	mux.HandleFunc("/api/check-global", apiCheckGlobal)
+	mux.HandleFunc("/api/progress", apiProgress)
+	mux.HandleFunc("/api/cancel-connect", apiCancelConnect)
+	mux.HandleFunc("/api/exit-nodes", apiExitNodes)
+	mux.HandleFunc("/api/switch-exit", apiSwitchExit)
+	mux.HandleFunc("/api/import", apiPair)
+	mux.HandleFunc("/api/update", apiUpdate)
+	go func() {
+		for i := 0; i < 60; i++ {
+			ln, err := net.Listen("tcp", listen)
+			if err == nil {
+				http.Serve(ln, mux)
+				return
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+	}()
+	fmt.Println("云上老兵·家宽 Windows 原型", version, "http://"+listen)
+
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		systray.Run(func() {
+			systray.SetIcon(iconICO)
+			systray.SetTitle("家宽")
+			systray.SetTooltip("云上老兵·家宽")
+			mOpen := systray.AddMenuItem("打开主窗口", "")
+			mKR := systray.AddMenuItem("换出口：韩国", "")
+			mJP := systray.AddMenuItem("换出口：日本", "")
+			mOff := systray.AddMenuItem("断开", "")
+			systray.AddSeparator()
+			mQuit := systray.AddMenuItem("退出", "")
+			go func() {
+				for {
+					select {
+					case <-mOpen.ClickedCh:
+						openBrowser()
+					case <-mKR.ClickedCh:
+						go doSwitchExit("KR", "")
+					case <-mJP.ClickedCh:
+						go doSwitchExit("JP", "")
+					case <-mOff.ClickedCh:
+						jobCancel()
+						kernel.StopAll()
+						st.mu.Lock()
+						st.Connected, st.ExitIP, st.Country = false, "", ""
+						st.mu.Unlock()
+					case <-mQuit.ClickedCh:
+						kernel.StopAll() // 杀内核子进程+关系统代理
+						systray.Quit()
+						os.Exit(0) // 主进程彻底退出，不留残留
+					}
+				}
+			}()
+			openBrowser()
+		}, func() {})
+	} else {
+		select {}
+	}
+}

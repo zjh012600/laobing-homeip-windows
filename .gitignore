@@ -1,0 +1,6 @@
+*.exe
+*.zip
+kernels/
+app/icon.png
+app/icon.ico
+app/rsrc.syso
