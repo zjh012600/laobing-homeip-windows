@@ -9,8 +9,8 @@ import (
 // v0.5.6 虚拟网卡假生效修复：真机两项同勾，normalize 静默关 TUN，
 // 用户勾了没弹管理员、也不知没生效。前端互斥+提权，后端回读。
 func TestV056TunNotFakeEffective(t *testing.T) {
-	if version != "0.6.3" {
-		t.Errorf("version=%s want 0.6.3", version)
+	if version != "0.6.4" {
+		t.Errorf("version=%s want 0.6.4", version)
 	}
 	// 互斥归一化行为不变，但结果必须回前端同步（apiPrefs warning/opts）
 	o := normalizeOptions(Options{TUN: true, SysProxy: true})

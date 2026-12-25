@@ -9,8 +9,8 @@ import (
 // v0.6.2 真机录制：缓存命中但网卡已没，Adapter not found 10 台全死。
 // 自愈：连接前真验网卡存在、not found 清缓存重建同台重试。
 func TestV062AdapterNotFoundSelfHeal(t *testing.T) {
-	if version != "0.6.3" {
-		t.Errorf("version=%s want 0.6.3", version)
+	if version != "0.6.4" {
+		t.Errorf("version=%s want 0.6.4", version)
 	}
 	seg := "open_tun\nAdapter 'LaobingHomeIP' not found\nExiting due to fatal error\n"
 	if !isAdapterNotFoundError(seg) {

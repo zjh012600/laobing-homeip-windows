@@ -9,8 +9,8 @@ import (
 // v0.5.9 真机 curl 出口仍本机（全局未生效）：回读只查路由存在、
 // 连接只验代理口、已连接改开关旧会话不重连，三处一起漏。
 func TestV059GlobalReallyTakesOver(t *testing.T) {
-	if version != "0.6.3" {
-		t.Errorf("version=%s want 0.6.3", version)
+	if version != "0.6.4" {
+		t.Errorf("version=%s want 0.6.4", version)
 	}
 	// TUN 配置：gvisor（非 system）、strict-route 不绑断线保护、IPv6 接管
 	for _, ks := range []bool{true, false} {

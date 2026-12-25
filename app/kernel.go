@@ -32,6 +32,8 @@ type Kernel struct {
 	fwdGen          int64                    // 转发器代次：迟到日志标明是上一台的，不串台误判
 	fwdLogs         []string                 // 转发器日志内存副本：文件被子进程占用写不进时也必显
 	ensuredAdapters map[int]bool             // 已确认建好的专用网卡序号，复用不重跑 tapctl (v0.4.4)
+	tunLocal        string                   // 免费隧道本端 IP (PUSH_REPLY ifconfig 解析)
+	tunPeer         string                   // 免费隧道对端/网关 IP (系统代理模式加路由用 v0.6.4)
 }
 
 // freePort 找一个空闲本地端口 (绑 0 让系统分配)，残留进程占了旧口也不撞
@@ -568,6 +570,33 @@ func buildOpenVPNConfigDNSMode(ovpnConfig string, warpFront bool, fwdPort int, d
 	return head.String() + strings.Join(body, "\n"), nil
 }
 
+// parseTunnelIfconfig 从 openvpn 日志段解析隧道本端/对端 IP。
+// PUSH_REPLY 形态: ifconfig 10.239.85.169 10.239.85.170 (本端 对端)。
+// 系统代理模式 (v0.6.4) 要拿对端当隧道网关加高 metric 默认路由:
+// route-nopull 后网卡只有 /30 直连路由，mihomo interface-name 绑
+// 网卡拨公网 IP 时该网卡上无路由可选，CONNECT 被关 (真机 EOF)。
+func parseTunnelIfconfig(segment string) (string, string) {
+	local, peer := "", ""
+	for _, line := range strings.Split(segment, "\n") {
+		if i := strings.Index(line, "ifconfig "); i >= 0 {
+			f := strings.FieldsFunc(line[i+len("ifconfig "):], func(r rune) bool {
+				return r == ' ' || r == ',' || r == '\t'
+			})
+			if len(f) >= 2 && net.ParseIP(f[0]) != nil && net.ParseIP(f[1]) != nil {
+				local, peer = f[0], f[1] // 取最后一次 PUSH_REPLY
+			}
+		}
+	}
+	return local, peer
+}
+
+// TunnelPeer 免费隧道对端网关 IP (StartOpenVPN 成功后有效)
+func (k *Kernel) TunnelPeer() string {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.tunPeer
+}
+
 // isLoopbackRouteDest route 目标是否回环段 (127.0.0.0/8)：这类路由
 // 无论经哪个网关都会打坏 openvpn↔转发器/usque 的本地回环 (v0.4.6)
 func isLoopbackRouteDest(dest string) bool {
@@ -799,6 +828,10 @@ func (k *Kernel) StartOpenVPN(ctx context.Context, ovpnConfig string, warpFront,
 	for adapterTry := 1; ; {
 		err := k.startOpenVPNOnce(ctx, cfg, warpFront, nodeHost, fwdPort, adapterTry)
 		if err == nil {
+			local, peer := parseTunnelIfconfig(k.logSegment("openvpn"))
+			k.mu.Lock()
+			k.tunLocal, k.tunPeer = local, peer
+			k.mu.Unlock()
 			return dedicatedAdapterName(adapterTry), nil
 		}
 		seg := k.logSegment("openvpn")

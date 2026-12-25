@@ -12,3 +12,7 @@ func (k *Kernel) ensureDedicatedAdapter(ctx context.Context, n int) (string, err
 func (k *Kernel) cleanupResidualKernels() {}
 
 func (k *Kernel) cleanupNetwork() string { return "路由已清(非Windows跳过)" }
+
+func (k *Kernel) addTunnelDefaultRoute(ctx context.Context, adapter, peer string) error {
+	return nil // 非 Windows 桌面测试桩
+}

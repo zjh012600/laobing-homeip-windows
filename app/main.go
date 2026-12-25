@@ -32,7 +32,7 @@ var iconICO []byte
 //go:embed icon.png
 var iconPNG []byte
 
-const version = "0.6.3"
+const version = "0.6.4"
 const listen = "127.0.0.1:18089"
 
 type State struct {
@@ -816,8 +816,15 @@ func runConnect(ctx context.Context, logf, stagef func(string, ...any), req conn
 					continue
 				}
 				if !freeGlobal {
-					// 系统代理模式：起 mihomo 7890，出站绑隧道网卡；
-					// 起不来/出口不通都换台，不报假通
+					// 系统代理模式 (v0.6.4 修 EOF)：先给隧道网卡加高
+					// metric 默认路由经对端网关，mihomo 绑网卡拨号
+					// 才有路；再起 mihomo 7890。任一不成换台明说
+					if err := kernel.addTunnelDefaultRoute(ctx, adapter, kernel.TunnelPeer()); err != nil {
+						lastErr = fmt.Errorf("系统代理路由没加上：%v", err)
+						logf("✗ %v，换下一台", lastErr)
+						kernel.stop("openvpn")
+						continue
+					}
 					if err := kernel.StartMihomo(ctx, freeSysProxyYAML(adapter, req.Opts.ChinaDirect)); err != nil {
 						lastErr = fmt.Errorf("系统代理口没起来：%v", err)
 						logf("✗ %v，换下一台", lastErr)

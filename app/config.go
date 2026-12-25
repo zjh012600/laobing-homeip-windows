@@ -576,7 +576,7 @@ func freeSysProxyYAML(adapter string, chinaDirect bool) string {
 	b.WriteString("# 云上老兵·家宽 Windows 免费连接系统代理配置（自动生成）\n")
 	b.WriteString("mixed-port: 7890\nallow-lan: false\nmode: rule\nlog-level: info\nipv6: false\n")
 	b.WriteString("external-controller: 127.0.0.1:9090\n")
-	b.WriteString("dns:\n  enable: true\n  ipv6: false\n  enhanced-mode: fake-ip\n  respect-rules: true\n  nameserver:\n    - 'https://1.1.1.1/dns-query'\n  proxy-server-nameserver:\n    - 223.5.5.5\n    - 8.8.8.8\n")
+	b.WriteString("dns:\n  enable: true\n  ipv6: false\n  enhanced-mode: fake-ip\n  respect-rules: true\n  nameserver:\n    - 'https://1.1.1.1/dns-query#免费家宽出口'\n  proxy-server-nameserver:\n    - 223.5.5.5\n    - 8.8.8.8\n")
 	if chinaDirect {
 		b.WriteString("  nameserver-policy:\n    'geosite:cn':\n      - 223.5.5.5\n")
 	}
