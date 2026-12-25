@@ -32,7 +32,7 @@ var iconICO []byte
 //go:embed icon.png
 var iconPNG []byte
 
-const version = "0.6.1"
+const version = "0.6.2"
 const listen = "127.0.0.1:18089"
 
 type State struct {

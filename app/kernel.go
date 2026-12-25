@@ -771,12 +771,25 @@ func (k *Kernel) StartOpenVPN(ctx context.Context, ovpnConfig string, warpFront 
 	// open_tun (v0.4.2 真机 PUSH_REPLY 都收到了、5 台全死在这)。
 	// 用 tapctl 建只归本程序的适配器并 --dev-node 指定；这块仍被
 	// 占死就换下一块 (LaobingHomeIP2/3) 同台重试，不整台放弃。
-	for adapterTry := 1; ; adapterTry++ {
+	rebuilt := map[int]bool{}
+	for adapterTry := 1; ; {
 		err := k.startOpenVPNOnce(ctx, cfg, warpFront, nodeHost, fwdPort, adapterTry)
 		if err == nil {
 			return nil
 		}
-		if adapterTry >= 3 || !isWintunInUseError(k.logSegment("openvpn")) || ctx.Err() != nil ||
+		seg := k.logSegment("openvpn")
+		// v0.6.2 自愈：网卡 not found = 缓存命中但网卡已没，清缓存
+		// 重建同一块、同台重试一次，不换台不换块
+		if isAdapterNotFoundError(seg) && !rebuilt[adapterTry] && ctx.Err() == nil && !k.tapctlMissing() {
+			rebuilt[adapterTry] = true
+			k.adapterCacheInvalidate(dedicatedAdapterName(adapterTry))
+			k.appendLog("openvpn", fmt.Sprintf("[网卡] 专用网卡 %s 已不存在，清缓存重建后同台重试…",
+				dedicatedAdapterName(adapterTry)))
+			k.stopProcess("openvpn")
+			time.Sleep(time.Second)
+			continue
+		}
+		if adapterTry >= 3 || !isWintunInUseError(seg) || ctx.Err() != nil ||
 			k.tapctlMissing() {
 			return err
 		}
@@ -785,6 +798,7 @@ func (k *Kernel) StartOpenVPN(ctx context.Context, ovpnConfig string, warpFront 
 			dedicatedAdapterName(adapterTry), dedicatedAdapterName(adapterTry+1)))
 		k.stopProcess("openvpn") // 只停进程，转发器数据面保留给重试
 		time.Sleep(time.Second)
+		adapterTry++
 	}
 }
 
@@ -844,6 +858,9 @@ func (k *Kernel) startOpenVPNOnce(ctx context.Context, cfg string, warpFront boo
 		// 上层换专用网卡同台重试，错误里明说不是节点的问题
 		if strings.Contains(s, "AUTH_FAILED") {
 			return fmt.Errorf("节点认证失败（AUTH_FAILED），快速换一台%s", fwdNote(warpFront, s))
+		}
+		if isAdapterNotFoundError(s) {
+			return fmt.Errorf("专用虚拟网卡已不存在（缓存过期），清缓存重建同台重试%s", fwdNote(warpFront, s))
 		}
 		if isWintunInUseError(s) {
 			return fmt.Errorf("虚拟网卡被占用/禁用（不是节点问题），换专用网卡重试%s", fwdNote(warpFront, s))

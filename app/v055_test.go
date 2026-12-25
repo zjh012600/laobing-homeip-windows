@@ -8,8 +8,8 @@ import (
 // v0.5.5 分流误判修复：GEOIP no-resolve + DNS nameserver-policy 防污染。
 // 真机实测 fonts.googleapis.com 等被223.5.5.5解析成CN IP误判DIRECT。
 func TestV055GeoIPNoResolveAndDNSPolicy(t *testing.T) {
-	if version != "0.6.1" {
-		t.Errorf("version=%s want 0.6.1", version)
+	if version != "0.6.2" {
+		t.Errorf("version=%s want 0.6.2", version)
 	}
 	ps := []Proxy{{Name: "n1", Type: "vless", Server: "example.com", Port: 443, UUID: "u"}}
 	y := mihomoYAML(ps, Options{ChinaDirect: true})

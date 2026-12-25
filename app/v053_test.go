@@ -111,7 +111,7 @@ func TestV053UI(t *testing.T) {
 			t.Errorf("main.go 缺 %s", want)
 		}
 	}
-	if version != "0.6.1" {
-		t.Errorf("version=%s want 0.6.1", version)
+	if version != "0.6.2" {
+		t.Errorf("version=%s want 0.6.2", version)
 	}
 }

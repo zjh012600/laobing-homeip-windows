@@ -39,15 +39,22 @@ func (k *Kernel) ensureDedicatedAdapter(ctx context.Context, n int) (string, err
 	cached := k.ensuredAdapters[n]
 	k.mu.Unlock()
 	if cached || k.adapterCacheHit(name) {
-		// 落盘缓存命中：跳过 tapctl list (真机 13 秒) 与 netsh 启用 (9 秒)
-		k.mu.Lock()
-		if k.ensuredAdapters == nil {
-			k.ensuredAdapters = map[int]bool{}
+		if !adapterPresentInInterfaces(name) {
+			// v0.6.2：缓存命中但网卡已没 (被删/驱动重装)，清缓存
+			// 走下面完整确认重建，不带不存在的网卡去连
+			k.appendLog("openvpn", fmt.Sprintf("[网卡] 缓存里有 %s 但系统里已找不到，清缓存重建…", name))
+			k.adapterCacheInvalidate(name)
+		} else {
+			// 落盘缓存命中且网卡真在：跳过 tapctl list (真机 13 秒) 与 netsh 启用 (9 秒)
+			k.mu.Lock()
+			if k.ensuredAdapters == nil {
+				k.ensuredAdapters = map[int]bool{}
+			}
+			k.ensuredAdapters[n] = true
+			k.mu.Unlock()
+			k.presetAdapterDNS(ctx, name)
+			return name, nil
 		}
-		k.ensuredAdapters[n] = true
-		k.mu.Unlock()
-		k.presetAdapterDNS(ctx, name)
-		return name, nil
 	}
 	out, err := k.runTapctl(ctx, "list", "--hwid", "wintun")
 	if err != nil {

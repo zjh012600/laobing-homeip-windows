@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -169,4 +170,33 @@ func (k *Kernel) adapterDNSPresetDone(name string) bool {
 func (k *Kernel) adapterDNSMarkDone(name string) {
 	os.MkdirAll(stateDir(), 0o700)
 	os.WriteFile(k.adapterDNSMarkerPath(name), []byte("8.8.8.8\n1.1.1.1\n"), 0o600)
+}
+
+// isAdapterNotFoundError openvpn 日志是否死在专用网卡已不存在
+// (v0.6.2 真机录制掉链子)：缓存命中但网卡已被删/驱动重装后没了，
+// PUSH_REPLY 都收到了，open_tun 报 Adapter 'LaobingHomeIP' not found
+// fatal。旧版只认占用错误换 2/3 块，not found 落到通用 fatal 判死
+// 换台，10 台全死同一块不存在的网卡。not found 必须清缓存重建同块
+// 网卡、同台重试。
+func isAdapterNotFoundError(segment string) bool {
+	if strings.Contains(segment, "wintun device [") && strings.Contains(segment, "] opened") {
+		return false
+	}
+	return strings.Contains(segment, "Adapter '") && strings.Contains(segment, "' not found")
+}
+
+// adapterPresentInInterfaces 连接前真验网卡存在 (v0.6.2)：缓存只证明
+// 以前建过，不证明现在还在。net.Interfaces 是本地枚举、毫秒级，
+// 不跑 tapctl list (真机 4-13 秒)；查不到就清缓存走完整确认重建，
+// 误报不存在也安全 (create 撞 already exists 视为复用)。
+func adapterPresentInInterfaces(name string) bool {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return false
+	}
+	names := make([]string, 0, len(ifaces))
+	for _, ifc := range ifaces {
+		names = append(names, ifc.Name)
+	}
+	return adapterExists(names, name)
 }
