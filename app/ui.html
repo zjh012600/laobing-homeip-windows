@@ -109,7 +109,7 @@ button.copybtn{background:#fff;color:#0d47a1;border:1px solid #90caf9;padding:5p
 <button class="copybtn" onclick="copyLog('kernlog')">📋 复制这份</button>
 <pre class="log" id="kernlog"></pre></details></div>
 <div id="free"><div class="card">
-<p>👉 第一次用点上面吸顶的大圆按钮就行，自动选最快的家宽出口，不用注册</p></div>
+<p>👉 第一次用点上面吸顶的大圆按钮就行，自动选最快的家宽出口，不用注册<br><small class="hint">默认系统代理：只有浏览器等读系统代理的软件走家宽；想所有软件都走，勾下面「虚拟网卡（全局模式）」再连</small></p></div>
 <div class="card"><button class="act" id="refreshnodes" onclick="nodes(true)">刷新节点</button>
 <span class="hint" id="nodestat">点下面一行就连那台（先走 WARP 前置，不通自动换台）；大圆按钮自动选最快</span>
 <details class="listbox" id="freebox" open><summary onclick="listToggle('free',this)">📋 免费节点列表 <small id="freecount">（默认显示10行）</small><button class="ghost morebtn" id="freemore" style="display:none" onclick="toggleMoreList(event,'free')"></button></summary><div class="freerows" id="nodelist"></div></details></div></div>
@@ -134,7 +134,7 @@ button.copybtn{background:#fff;color:#0d47a1;border:1px solid #90caf9;padding:5p
 </div></div>
 <div class="card">
 <div class="sw"><span>虚拟网卡（全局模式）<br><small id="tunhint">所有软件都走当前节点（任意节点都可全局，不只家宽），与系统代理二选一</small><br><small class="hint">手动验法：开命令行 cmd 后输入 <code>curl ipinfo.io</code>，出口是节点 IP 就是全局生效；是本机 IP 就是没生效</small></span><input type="checkbox" id="tun"></div>
-<div class="sw"><span>系统代理（默认）<br><small>只管读系统代理的软件，不用管理员权限，与虚拟网卡二选一</small></span><input type="checkbox" id="sys" checked></div>
+<div class="sw"><span>系统代理（默认）<br><small>只管读系统代理的软件，与虚拟网卡二选一（服务器模式不用管理员；免费连接建隧道网卡仍要管理员）</small></span><input type="checkbox" id="sys" checked></div>
 <div class="sw"><span>国内直连<br><small>中国IP库，国内网站不绕路</small></span><input type="checkbox" id="cn" checked></div>
 </div>
 <div id="set" style="display:none" class="card"><p style="margin:0 0 10px"><b>服务器配对 / 导入订阅</b> <span class="hint">配好后去「服务器 / 导入」页点节点连接，这里只管添加</span></p><p style="margin:4px 0"><b>自己的服务器配对</b><br>

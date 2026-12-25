@@ -32,7 +32,7 @@ var iconICO []byte
 //go:embed icon.png
 var iconPNG []byte
 
-const version = "0.6.2"
+const version = "0.6.3"
 const listen = "127.0.0.1:18089"
 
 type State struct {
@@ -646,11 +646,19 @@ func runConnect(ctx context.Context, logf, stagef func(string, ...any), req conn
 		kernel.cleanupResidualKernels() // 残留 openvpn/mihomo 占着网卡先清 (v0.4.3)
 	}
 	if req.Mode == "free" {
-		// 免费直连要建 wintun 网卡，非管理员提前明说，不等一轮超时
+		// v0.6.3 用户定版：免费不要默认全局。勾虚拟网卡=全局，
+		// 没勾=系统代理 (默认，只管读系统代理的软件)。
+		// 两种都要建 OpenVPN 隧道网卡，非管理员提前明说。
+		freeGlobal := req.Opts.TUN
+		if freeGlobal {
+			logf("免费连接·全局模式：整机流量都走家宽出口（你勾了虚拟网卡）")
+		} else {
+			logf("免费连接·系统代理模式（默认）：只有浏览器等读系统代理的软件走家宽，其余走本机宽带；想全局勾「虚拟网卡」重连")
+		}
 		if !isAdmin() {
-			logf("❌ 不是管理员运行，建不了虚拟网卡")
+			logf("❌ 不是管理员运行，建不了隧道网卡")
 			return map[string]any{"ok": false,
-				"error": "免费连接是全局模式，要建虚拟网卡：请关掉本程序，右键图标选「以管理员身份运行」再点一键连接",
+				"error": "免费连接要建隧道网卡：请关掉本程序，右键图标选「以管理员身份运行」再点一键连接",
 				"notes": notes}
 		}
 		// 并行准备 (v0.4.7 提速)：拉清单 / WARP 注册探活 / 清残留+网卡
@@ -795,7 +803,8 @@ func runConnect(ctx context.Context, logf, stagef func(string, ...any), req conn
 					label = fmt.Sprintf("直连 第%d/%d台%s %s%s %s:%d", tried, maxTry, pickTag, flagEmoji(n.CountryShort), n.CountryShort, n.IP, n.Port)
 					stagef("【%s】评分%d ping%dms，直连（无 WARP 前置），等隧道起来…", label, n.Score, n.Ping)
 				}
-				if err := kernel.StartOpenVPN(ctx, string(cfgBytes), warp, label); err != nil {
+				adapter, err := kernel.StartOpenVPN(ctx, string(cfgBytes), warp, freeGlobal, label)
+				if err != nil {
 					lastErr = err
 					if strings.Contains(err.Error(), "AUTH_FAILED") {
 						blacklistFreeNode(n.IP, warp)
@@ -806,29 +815,71 @@ func runConnect(ctx context.Context, logf, stagef func(string, ...any), req conn
 					kernel.stop("openvpn")
 					continue
 				}
-				logf("隧道起来了，验数据面出口是不是真家宽 IP（不通快速换台，不报假通）…")
+				if !freeGlobal {
+					// 系统代理模式：起 mihomo 7890，出站绑隧道网卡；
+					// 起不来/出口不通都换台，不报假通
+					if err := kernel.StartMihomo(ctx, freeSysProxyYAML(adapter, req.Opts.ChinaDirect)); err != nil {
+						lastErr = fmt.Errorf("系统代理口没起来：%v", err)
+						logf("✗ %v，换下一台", lastErr)
+						kernel.stop("mihomo")
+						kernel.stop("openvpn")
+						continue
+					}
+					logf("隧道起来了，系统代理口已开（出站绑网卡 %s），验经代理出口是不是真家宽 IP…", adapter)
+				} else {
+					logf("隧道起来了，验数据面出口是不是真家宽 IP（不通快速换台，不报假通）…")
+				}
 				// 数据面验活 (v0.4.8)：Initialization 不等于通——真机
 				// 直连台 init 后 ping-restart 数据面死。出口探活与
 				// 日志死讯 (ping-restart/abort) 并行看，谁先判死谁算，
 				// 不等探活两轮耗满才换台
-				exit, perr := kernel.probeExitFast(ctx)
+				var exit map[string]string
+				var perr error
+				if freeGlobal {
+					exit, perr = kernel.probeExitFast(ctx)
+				} else {
+					exit, perr = probeViaProxy(ctx)
+					if perr == nil {
+						// 反验没偷偷全局：不读系统代理的出口应是本机，
+						// 与家宽出口相同说明路由被接管/残留，明说不装
+						if d, derr := probeDirect(ctx); derr == nil {
+							if d["ip"] == exit["ip"] {
+								logf("⚠️ 不读系统代理的出口也是 %s，和家宽出口相同——可能有别的 VPN/残留路由在接管整机，本程序没加全局路由", d["ip"])
+							} else {
+								logf("✅ 没全局：不读系统代理的出口是本机 %s，只有读系统代理的软件走家宽 %s", d["ip"], exit["ip"])
+							}
+						}
+					}
+				}
 				if perr != nil {
 					lastErr = fmt.Errorf("节点 %s 隧道起来但出口不通：%v", n.CountryShort, perr)
 					logf("✗ 出口验活不通：%v，换下一台", perr)
+					kernel.stop("mihomo")
 					kernel.stop("openvpn")
 					continue
+				}
+				if !freeGlobal {
+					setSystemProxy(true)
 				}
 				st.mu.Lock()
 				st.Connected, st.Mode, st.Since, st.Country, st.ExitIP = true, "free", time.Now(), n.CountryShort, exit["ip"]
 				st.FreeCurrentIP, st.FreeLastIP = n.IP, n.IP
-				st.TunEffective, st.TunDetail = true, "免费连接虚拟网卡已生效（全局模式，出口已回读）"
+				if freeGlobal {
+					st.TunEffective, st.TunDetail = true, "免费连接全局模式已生效（整机走家宽，出口已回读）"
+				} else {
+					st.TunEffective, st.TunDetail = false, "免费连接系统代理模式（默认，只管读系统代理的软件；勾虚拟网卡重连才全局）"
+				}
 				st.mu.Unlock()
 				saveState()
 				via := "直连"
 				if warp {
 					via = "WARP前置"
 				}
-				notes = append(notes, "已连免费节点 "+n.CountryShort+"（"+via+"，全局模式）")
+				modeNote := "系统代理模式"
+				if freeGlobal {
+					modeNote = "全局模式"
+				}
+				notes = append(notes, "已连免费节点 "+n.CountryShort+"（"+via+"，"+modeNote+"）")
 				stagef("✅ 已连上：%s%s 出口 %s（%s）", flagEmoji(n.CountryShort), n.CountryShort, exit["ip"], via)
 				return map[string]any{"ok": true, "notes": notes, "exit_ip": exit["ip"], "country": n.CountryShort, "free_ip": n.IP}
 			}

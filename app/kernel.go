@@ -425,13 +425,25 @@ func (k *Kernel) StartMihomo(ctx context.Context, yaml string) error {
 // 节点自带的 socks/http-proxy 与我们要覆盖的重试/MTU/proto 先剥掉防冲突；
 // 已移除的 socks-proxy-retry 不再写 (只刷 DEPRECATED 警告，混淆判读)。
 func buildOpenVPNConfig(ovpnConfig string, warpFront bool, fwdPort int) (string, error) {
-	return buildOpenVPNConfigDNS(ovpnConfig, warpFront, fwdPort, false)
+	return buildOpenVPNConfigMode(ovpnConfig, warpFront, fwdPort, false, true)
+}
+
+// buildOpenVPNConfigMode global=true 全局 (def1 整机走隧道);
+// global=false 系统代理模式 (v0.6.3，用户定版免费不要默认全局):
+// 隧道只建网卡不接管路由，流量由 mihomo 系统代理口经
+// interface-name 绑这块网卡出去，不读系统代理的软件走本机宽带。
+func buildOpenVPNConfigMode(ovpnConfig string, warpFront bool, fwdPort int, dnsPreset, global bool) (string, error) {
+	return buildOpenVPNConfigDNSMode(ovpnConfig, warpFront, fwdPort, dnsPreset, global)
 }
 
 // dnsPreset=true 表示专用网卡 DNS 已预置 8.8.8.8/1.1.1.1 (v0.4.7)，
 // 节点推送的 dhcp-option DNS/WINS 可忽略，省 NETSH 删/设/加 DNS
 // 三步约 7 秒；未预置时不忽略，宁慢勿 DNS 泄漏/无 DNS。
 func buildOpenVPNConfigDNS(ovpnConfig string, warpFront bool, fwdPort int, dnsPreset bool) (string, error) {
+	return buildOpenVPNConfigDNSMode(ovpnConfig, warpFront, fwdPort, dnsPreset, true)
+}
+
+func buildOpenVPNConfigDNSMode(ovpnConfig string, warpFront bool, fwdPort int, dnsPreset, global bool) (string, error) {
 	if warpFront && (fwdPort <= 0 || fwdPort > 65535) {
 		return "", fmt.Errorf("WARP转发口未就绪（%d），不启动免费节点", fwdPort)
 	}
@@ -520,8 +532,14 @@ func buildOpenVPNConfigDNS(ovpnConfig string, warpFront bool, fwdPort int, dnsPr
 	// Initialization 后立刻 WSAECONNABORTED。转发器/usque 的本地
 	// 回环流量不进 TUN；usque 到 CF 端点靠下面 net_gateway 排除
 	head.WriteString("pull-filter ignore \"redirect-gateway\"\n")
-	head.WriteString("route 0.0.0.0 128.0.0.0 vpn_gateway\n")
-	head.WriteString("route 128.0.0.0 128.0.0.0 vpn_gateway\n")
+	if global {
+		head.WriteString("route 0.0.0.0 128.0.0.0 vpn_gateway\n")
+		head.WriteString("route 128.0.0.0 128.0.0.0 vpn_gateway\n")
+	} else {
+		// 系统代理模式：不拉节点推送的任何路由、不加 def1，
+		// 整机默认路由不动 (v0.6.3)
+		head.WriteString("route-nopull\n")
+	}
 	// VPNGate 通用账号密码 vpn/vpn 内联写入 (v0.4.4)：旧版只留节点
 	// 裸 auth-user-pass，隐藏窗口无处输凭据，节点直接 AUTH_FAILED；
 	// 安卓 OvpnService 一直是 setUsername/Password("vpn") 才通的
@@ -531,16 +549,20 @@ func buildOpenVPNConfigDNS(ovpnConfig string, warpFront bool, fwdPort int, dnsPr
 		head.WriteString("tun-mtu 1200\nmssfix 1160\n")
 		// WARP 端点走原网关，防 OpenVPN 全局路由把 usque 自己的连接
 		// 绕进隧道形成环路 (安卓靠排除自家包名，Windows 靠路由排除)
-		head.WriteString("route 162.159.192.0 255.255.252.0 net_gateway\n")
-		head.WriteString("route 188.114.96.0 255.255.254.0 net_gateway\n")
+		if global {
+			head.WriteString("route 162.159.192.0 255.255.252.0 net_gateway\n")
+			head.WriteString("route 188.114.96.0 255.255.254.0 net_gateway\n")
+		}
 	} else {
 		head.WriteString("tun-mtu 1400\nmssfix 1360\n")
 		// 直连阶段 remote 是节点公网 IP：手动 def1 不再自动加 remote
 		// 主机路由，必须自己加经原网关的 /32，否则连节点的流量进
 		// 隧道形成环路。remote 是域名时 openvpn 解析后无从预加，
 		// 靠节点配置多为 IP (VPNGate 清单即 IP)
-		if ip := net.ParseIP(remoteHost); ip != nil && ip.To4() != nil && !ip.IsLoopback() {
-			head.WriteString(fmt.Sprintf("route %s 255.255.255.255 net_gateway\n", remoteHost))
+		if global {
+			if ip := net.ParseIP(remoteHost); ip != nil && ip.To4() != nil && !ip.IsLoopback() {
+				head.WriteString(fmt.Sprintf("route %s 255.255.255.255 net_gateway\n", remoteHost))
+			}
 		}
 	}
 	return head.String() + strings.Join(body, "\n"), nil
@@ -718,14 +740,16 @@ func (k *Kernel) appendLog(name, line string) {
 // label 阶段标签 (如「阶段1/2·WARP前置 第2/5台 JP 1.2.3.4」) 写进日志
 // 分隔行：翻日志时每台属于哪个阶段一目了然，直连阶段的 Attempting
 // 直连节点 IP 不再被误读成 WARP 阶段没生效 (v0.4.0 真机)。
-func (k *Kernel) StartOpenVPN(ctx context.Context, ovpnConfig string, warpFront bool, label string) error {
+// StartOpenVPN 返回实际用的专用网卡名 (系统代理模式 mihomo
+// interface-name 要绑它)。global=false 不接管整机路由。
+func (k *Kernel) StartOpenVPN(ctx context.Context, ovpnConfig string, warpFront, global bool, label string) (string, error) {
 	if _, err := os.Stat(k.path("openvpn")); err != nil {
-		return fmt.Errorf("openvpn 内核未就位")
+		return "", fmt.Errorf("openvpn 内核未就位")
 	}
 	// 依赖 DLL 预检：文件名必须连字符 (libssl-3-x64.dll)，下划线版加载即退出且日志为空 (v0.3.5 真机)
 	for _, dll := range []string{"libssl-3-x64.dll", "libcrypto-3-x64.dll", "libpkcs11-helper-1.dll", "wintun.dll"} {
 		if _, err := os.Stat(filepath.Join(k.dir, dll)); err != nil {
-			return fmt.Errorf("openvpn 缺少 %s，请重新解压完整包", dll)
+			return "", fmt.Errorf("openvpn 缺少 %s，请重新解压完整包", dll)
 		}
 	}
 	cfg := filepath.Join(k.dir, "free.ovpn")
@@ -738,23 +762,23 @@ func (k *Kernel) StartOpenVPN(ctx context.Context, ovpnConfig string, warpFront 
 		wp := k.warpPort
 		k.mu.Unlock()
 		if wp <= 0 {
-			return fmt.Errorf("WARP前置端口未就绪，不启动免费节点")
+			return "", fmt.Errorf("WARP前置端口未就绪，不启动免费节点")
 		}
 		if nodeHost == "" {
-			return fmt.Errorf("节点配置没有 remote，无法经 WARP 转发")
+			return "", fmt.Errorf("节点配置没有 remote，无法经 WARP 转发")
 		}
 		fp, ferr := k.startForwarder(wp, nodeHost, nodePort)
 		if ferr != nil {
-			return fmt.Errorf("本地转发器起不来: %w", ferr)
+			return "", fmt.Errorf("本地转发器起不来: %w", ferr)
 		}
 		fwdPort = fp
 	} else {
 		k.stopForwarder()
 	}
-	built, err := buildOpenVPNConfigDNS(ovpnConfig, warpFront, fwdPort,
-		k.adapterDNSPresetDone(dedicatedAdapterName(1)))
+	built, err := buildOpenVPNConfigDNSMode(ovpnConfig, warpFront, fwdPort,
+		k.adapterDNSPresetDone(dedicatedAdapterName(1)), global)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if warpFront {
 		k.appendLog("openvpn", fmt.Sprintf("===== %s：openvpn 应先连本地转发口 127.0.0.1:%d，再经 WARP 连节点 %s:%d =====",
@@ -764,7 +788,7 @@ func (k *Kernel) StartOpenVPN(ctx context.Context, ovpnConfig string, warpFront 
 			label, nodeHost, nodePort))
 	}
 	if err := os.WriteFile(cfg, []byte(built), 0o600); err != nil {
-		return err
+		return "", err
 	}
 	// 专用 wintun 适配器 (v0.4.3)：不带 --dev-node 时 openvpn 只能捡
 	// 系统现成的 wintun 网卡，被别的 VPN/mihomo TUN 占用就死在
@@ -775,7 +799,7 @@ func (k *Kernel) StartOpenVPN(ctx context.Context, ovpnConfig string, warpFront 
 	for adapterTry := 1; ; {
 		err := k.startOpenVPNOnce(ctx, cfg, warpFront, nodeHost, fwdPort, adapterTry)
 		if err == nil {
-			return nil
+			return dedicatedAdapterName(adapterTry), nil
 		}
 		seg := k.logSegment("openvpn")
 		// v0.6.2 自愈：网卡 not found = 缓存命中但网卡已没，清缓存
@@ -791,7 +815,7 @@ func (k *Kernel) StartOpenVPN(ctx context.Context, ovpnConfig string, warpFront 
 		}
 		if adapterTry >= 3 || !isWintunInUseError(seg) || ctx.Err() != nil ||
 			k.tapctlMissing() {
-			return err
+			return "", err
 		}
 		k.adapterCacheInvalidate(dedicatedAdapterName(adapterTry))
 		k.appendLog("openvpn", fmt.Sprintf("[网卡] 专用网卡 %s 被占用/禁用，换 %s 同台重试…",

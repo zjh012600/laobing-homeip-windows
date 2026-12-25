@@ -564,3 +564,27 @@ func mihomoYAML(proxies []Proxy, o Options) string {
 	b.WriteString("  - MATCH,家宽出口\n")
 	return b.String()
 }
+
+// freeSysProxyYAML 免费连接系统代理模式 (v0.6.3)：OpenVPN 隧道网卡
+// 已建但不接管整机路由，mihomo 开 7890 系统代理口，出站用
+// type:direct + interface-name 绑隧道网卡——只有读系统代理的软件
+// 流量经家宽出口，其余走本机宽带。国内直连开时国内域名/IP 走
+// 内置 DIRECT (物理网卡) 不绕家宽。DNS fake-ip + respect-rules，
+// 非 CN 解析经隧道 DoH，CN 经 223.5.5.5 直连。
+func freeSysProxyYAML(adapter string, chinaDirect bool) string {
+	var b strings.Builder
+	b.WriteString("# 云上老兵·家宽 Windows 免费连接系统代理配置（自动生成）\n")
+	b.WriteString("mixed-port: 7890\nallow-lan: false\nmode: rule\nlog-level: info\nipv6: false\n")
+	b.WriteString("external-controller: 127.0.0.1:9090\n")
+	b.WriteString("dns:\n  enable: true\n  ipv6: false\n  enhanced-mode: fake-ip\n  respect-rules: true\n  nameserver:\n    - 'https://1.1.1.1/dns-query'\n  proxy-server-nameserver:\n    - 223.5.5.5\n    - 8.8.8.8\n")
+	if chinaDirect {
+		b.WriteString("  nameserver-policy:\n    'geosite:cn':\n      - 223.5.5.5\n")
+	}
+	fmt.Fprintf(&b, "proxies:\n  - name: 免费家宽出口\n    type: direct\n    udp: true\n    interface-name: %s\n", adapter)
+	b.WriteString("rules:\n")
+	if chinaDirect {
+		b.WriteString("  - GEOSITE,cn,DIRECT\n  - GEOIP,CN,DIRECT,no-resolve\n")
+	}
+	b.WriteString("  - MATCH,免费家宽出口\n")
+	return b.String()
+}

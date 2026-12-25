@@ -105,7 +105,7 @@ func TestStartOpenVPNKeepsForwarderAlive(t *testing.T) {
 	cfg = strings.Replace(cfg, "remote 127.0.0.1 443", fmt.Sprintf("remote 127.0.0.1 %d", echoPort), 1)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if err := kk.StartOpenVPN(ctx, cfg, true, "test"); err != nil {
+	if _, err := kk.StartOpenVPN(ctx, cfg, true, true, "test"); err != nil {
 		t.Fatalf("StartOpenVPN: %v\nlog:\n%s", err, kk.logTailN("openvpn", 50))
 	}
 	fwd := kk.forwarderLines(60)

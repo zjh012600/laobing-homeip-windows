@@ -53,7 +53,7 @@ func judgeGlobalCheck(in globalCheckInput) (verdict string, ok bool, headline, d
 		return "failed", false, "❌ 检验请求没通，不能确认全局",
 			"不读系统代理的检验请求失败：" + in.DirectErr + "。先确认能上网、连接没断，再点一次检验；还不行点问题反馈把日志发来。"
 	}
-	global := in.Mode == "free" || in.Tun
+	global := in.Tun // v0.6.3 免费默认系统代理，勾虚拟网卡才全局
 	if !global {
 		// 系统代理模式：不读系统代理的请求必然绕过 7890，
 		// 出口与代理出口不同就是铁证；相同多半是本机出口恰好同 IP，
@@ -122,7 +122,7 @@ func apiCheckGlobal(w http.ResponseWriter, r *http.Request) {
 		}
 		in.DirectIP, in.DirectLoc = exit["ip"], exit["loc"]
 	}()
-	if in.Connected && in.Mode == "server" {
+	if in.Connected && (in.Mode == "server" || !in.Tun) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -137,7 +137,7 @@ func apiCheckGlobal(w http.ResponseWriter, r *http.Request) {
 	wg.Wait()
 
 	// 网卡/路由回读：只在声称全局时查，系统代理模式不拿网卡判。
-	if in.Connected && (in.Mode == "free" || in.Tun) {
+	if in.Connected && in.Tun {
 		if in.Mode == "free" {
 			in.AdapterName = "LaobingHomeIP"
 			if err := checkTunAdapter(in.AdapterName); err != nil {
@@ -155,7 +155,7 @@ func apiCheckGlobal(w http.ResponseWriter, r *http.Request) {
 
 	// 检验结果回写状态栏口径：全局通过/没生效都以实测为准，
 	// 不再只靠连接当时的回读 (中途网卡被别的程序抢了也能发现)。
-	if in.Connected && (in.Mode == "free" || in.Tun) {
+	if in.Connected && in.Tun {
 		st.mu.Lock()
 		st.TunEffective = ok
 		st.TunDetail = strings.TrimPrefix(headline, "✅ ")

@@ -13,8 +13,8 @@ import (
 // 期间 tun.enable=false 就判死。改等就绪（45 秒）再回读，超时明说；
 // 全局文案任意节点可用，不只家宽。
 func TestV061TunWaitReady(t *testing.T) {
-	if version != "0.6.2" {
-		t.Errorf("version=%s want 0.6.2", version)
+	if version != "0.6.3" {
+		t.Errorf("version=%s want 0.6.3", version)
 	}
 	if tunReadyTimeout < 30*time.Second {
 		t.Errorf("tunReadyTimeout=%v too short for slow adapter build", tunReadyTimeout)
