@@ -11,8 +11,8 @@ import (
 // CONNECT 被关、出口验活 EOF，隧道起来也换台。补高 metric 默认路由
 // 经隧道对端网关（整机不全局），加完回读 NextHop。
 func TestV064FreeSysProxyRoute(t *testing.T) {
-	if version != "0.6.4" {
-		t.Errorf("version=%s want 0.6.4", version)
+	if version < "0.6.5" {
+		t.Errorf("version=%s want >=0.6.5", version)
 	}
 	seg := "PUSH: Received control message: 'PUSH_REPLY,ping 3,ping-restart 10,ifconfig 10.239.85.169 10.239.85.170,dhcp-option DNS 10.239.254.254,route-gateway 10.239.85.170,redirect-gateway def1'\n" +
 		"NETSH: netsh.exe interface ip set address 66 static 10.239.85.169 255.255.255.252\n" +

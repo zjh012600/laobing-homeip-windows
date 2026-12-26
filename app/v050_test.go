@@ -33,8 +33,12 @@ func TestV050DisconnectCleanup(t *testing.T) {
 			t.Errorf("StopAll 缺 %s", want)
 		}
 	}
+	// v0.6.5：清残留脚本拼装移 kernel.go residualCleanupScript (排除在管 PID)
+	if !strings.Contains(string(kb), "usque.exe") {
+		t.Error("residualCleanupScript 缺 usque.exe")
+	}
 	wb, _ := os.ReadFile("wintun_windows.go")
-	for _, want := range []string{"LaobingHomeIP*", "Remove-NetRoute", "usque.exe",
+	for _, want := range []string{"LaobingHomeIP*", "Remove-NetRoute",
 		"route delete 0.0.0.0", "route delete 128.0.0.0"} {
 		if !strings.Contains(string(wb), want) {
 			t.Errorf("cleanupNetwork 缺 %s", want)

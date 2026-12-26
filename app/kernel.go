@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/binary"
@@ -34,6 +35,7 @@ type Kernel struct {
 	ensuredAdapters map[int]bool             // 已确认建好的专用网卡序号，复用不重跑 tapctl (v0.4.4)
 	tunLocal        string                   // 免费隧道本端 IP (PUSH_REPLY ifconfig 解析)
 	tunPeer         string                   // 免费隧道对端/网关 IP (系统代理模式加路由用 v0.6.4)
+	extraPIDs       map[int]bool             // 短命子进程 (usque register) PID，清残留同样排除 (v0.6.6)
 }
 
 // freePort 找一个空闲本地端口 (绑 0 让系统分配)，残留进程占了旧口也不撞
@@ -135,6 +137,47 @@ func (k *Kernel) exited(name string) bool {
 		}
 	}
 	return false
+}
+
+// managedPIDs 本程序当前登记在管的子进程 PID 快照。清残留时必须排除：
+// 免费连接三线并行 (拉清单/WARP/清残留+网卡)，清残留的 PowerShell
+// 枚举慢数秒，会把刚启动探活已通的 usque 当残留杀掉 (2026-12-26
+// 外部反馈小兵 v0.6.4：探活 warp=on 后本地口全被拒绝，10 台白试)。
+func (k *Kernel) managedPIDs() []int {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	pids := make([]int, 0, len(k.procs))
+	for _, c := range k.procs {
+		if c != nil && c.Process != nil {
+			pids = append(pids, c.Process.Pid)
+		}
+	}
+	for pid := range k.extraPIDs {
+		pids = append(pids, pid)
+	}
+	return pids
+}
+
+// residualCleanupScript 清残留内核的 PowerShell 脚本 (纯函数，桌面可测)。
+// 只杀 kernels 目录下启动超过15秒的 openvpn/mihomo/usque，排除在管 PID。
+// 15秒闸门防并行竞态：注册中的 usque.exe 不在 procs 登记里，PID 快照
+// 赶不上时靠启动时间兜底 (2026-12-26 反馈 16:51/11:33 注册被误杀)。
+func residualCleanupScript(dir string, excludePIDs []int) string {
+	esc := strings.ReplaceAll(dir, "'", "''")
+	exclude := ""
+	if len(excludePIDs) > 0 {
+		parts := make([]string, len(excludePIDs))
+		for i, p := range excludePIDs {
+			parts[i] = strconv.Itoa(p)
+		}
+		exclude = " -and $_.ProcessId -notin @(" + strings.Join(parts, ",") + ")"
+	}
+	return fmt.Sprintf(
+		"Get-CimInstance Win32_Process | Where-Object { $_.CreationDate -lt (Get-Date).AddSeconds(-15) -and $_.ExecutablePath -and "+
+			"$_.ExecutablePath.StartsWith('%s', 'OrdinalIgnoreCase') -and "+
+			"$_.Name -in 'openvpn.exe','mihomo.exe','usque.exe'%s } | "+
+			"ForEach-Object { Write-Output ($_.Name + ' pid=' + $_.ProcessId); "+
+			"Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }", esc, exclude)
 }
 
 func (k *Kernel) stop(name string) {
@@ -299,7 +342,23 @@ func (k *Kernel) registerWarp(ctx context.Context) error {
 	os.MkdirAll(cmd.Dir, 0o700)
 	hideWindow(cmd)
 	cmd.Stdin = strings.NewReader("y\n")
-	out, err := cmd.CombinedOutput()
+	var buf bytes.Buffer
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	err := cmd.Start()
+	if err == nil {
+		k.mu.Lock()
+		if k.extraPIDs == nil {
+			k.extraPIDs = map[int]bool{}
+		}
+		k.extraPIDs[cmd.Process.Pid] = true
+		k.mu.Unlock()
+		err = cmd.Wait()
+		k.mu.Lock()
+		delete(k.extraPIDs, cmd.Process.Pid)
+		k.mu.Unlock()
+	}
+	out := buf.Bytes()
 	if _, serr := os.Stat(filepath.Join(stateDir(), "config.json")); serr != nil {
 		tail := string(out)
 		if len(tail) > 300 {

@@ -32,7 +32,7 @@ var iconICO []byte
 //go:embed icon.png
 var iconPNG []byte
 
-const version = "0.6.4"
+const version = "0.6.6"
 const listen = "127.0.0.1:18089"
 
 type State struct {
@@ -732,6 +732,7 @@ func runConnect(ctx context.Context, logf, stagef func(string, ...any), req conn
 			logf("⚠️ WARP 前置没通（%v），改直连试", warpErr)
 		}
 		var lastErr error
+		warpRestarted := false // WARP 阶段 usque 中途死了只重启一次 (v0.6.5)
 		for _, warp := range phases {
 			// 候选数 (v0.4.8)：旧版每阶段只试 5 台，非 443 占名额
 			// 白等超时后真候选没剩几台。443 优先后扩大到 WARP 10 台、
@@ -785,6 +786,24 @@ func runConnect(ctx context.Context, logf, stagef func(string, ...any), req conn
 				}
 				if ctx.Err() != nil {
 					return map[string]any{"ok": false, "error": "已取消或超时"}
+				}
+				// WARP 存活闸门 (v0.6.5，2026-12-26 外部反馈)：usque
+				// 探活通后中途死了 (被清残留误杀/自身崩溃)，旧版不查，
+				// 转发器连本地口全被拒绝、10 台白试约 47 秒才转直连。
+				// 每台开试前查进程：死了重启一次 WARP，再不行提前结束
+				// 本阶段转直连，不拿死口逐台试。
+				if warp && kernel.exited("usque") {
+					if warpRestarted {
+						logf("⚠️ WARP 前置进程又退出了，提前结束 WARP 阶段转直连，不再逐台白试")
+						break
+					}
+					warpRestarted = true
+					logf("⚠️ WARP 前置进程中途退出了（日志：%s），重启一次再继续…", kernel.logTail("usque"))
+					if rerr := kernel.StartWarp(ctx, logf); rerr != nil {
+						logf("⚠️ WARP 前置重启没成（%v），提前结束 WARP 阶段转直连", rerr)
+						break
+					}
+					logf("✅ WARP 前置已重启并探活通过，继续逐台连")
 				}
 				tried++
 				pickTag := ""

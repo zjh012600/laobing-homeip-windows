@@ -419,6 +419,10 @@ func mihomoYAML(proxies []Proxy, o Options) string {
 				if p.SNI != "" {
 					fmt.Fprintf(&b, "    servername: %s\n", p.SNI)
 				}
+				if p.Insecure || p.SNI == "" {
+					// 无 SNI 多为自签证书节点，验必败 (2026-12-26 Wendy 反馈同型)
+					b.WriteString("    skip-cert-verify: true\n")
+				}
 			}
 		case "hysteria2":
 			fmt.Fprintf(&b, "    password: %q\n", p.Password)
@@ -510,7 +514,9 @@ func mihomoYAML(proxies []Proxy, o Options) string {
 					fmt.Fprintf(&b, "    sni: %s\n", p.SNI)
 				}
 			}
-			if p.Insecure {
+			if p.Insecure || (p.TLS && p.SNI == "") {
+				// https 节点无 SNI 多为自签证书，验必败 unknown authority
+				// (2026-12-26 Wendy 反馈：http 节点连不上)
 				b.WriteString("    skip-cert-verify: true\n")
 			}
 		case "hysteria":

@@ -112,7 +112,7 @@ func TestV054APIAndUI(t *testing.T) {
 	if !strings.Contains(string(mb), `"/api/refresh-subscription"`) {
 		t.Error("main.go 缺刷新路由")
 	}
-	if version != "0.6.4" {
-		t.Errorf("version=%s want 0.6.4", version)
+	if version < "0.6.5" {
+		t.Errorf("version=%s want 0.6.5", version)
 	}
 }

@@ -125,16 +125,11 @@ func (k *Kernel) presetAdapterDNS(ctx context.Context, name string) {
 // cleanupResidualKernels 杀掉本程序 kernels 目录下残留的 openvpn/mihomo
 // 进程 (上次强杀主程序/关窗口时子进程没收干净，会一直占着 wintun
 // 适配器，下一轮 open_tun 必死「already in use」)。只认本目录路径，
-// 用户自己装的 OpenVPN/其它 VPN 不碰。调用时机：新连接 StopAll 之后、
-// 起任何内核之前，此时本目录下还活着的必是残留。
+// 用户自己装的 OpenVPN/其它 VPN 不碰。v0.6.5 起排除本程序在管 PID：
+// 免费连接并行准备时它与 StartWarp 同时跑，PowerShell 枚举慢数秒，
+// 旧版会把刚启动探活已通的 usque 当残留杀掉 (2026-12-26 外部反馈)。
 func (k *Kernel) cleanupResidualKernels() {
-	dir := strings.ReplaceAll(k.dir, "'", "''")
-	script := fmt.Sprintf(
-		"Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and "+
-			"$_.ExecutablePath.StartsWith('%s', 'OrdinalIgnoreCase') -and "+
-			"$_.Name -in 'openvpn.exe','mihomo.exe','usque.exe' } | "+
-			"ForEach-Object { Write-Output ($_.Name + ' pid=' + $_.ProcessId); "+
-			"Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }", dir)
+	script := residualCleanupScript(k.dir, k.managedPIDs())
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", script)

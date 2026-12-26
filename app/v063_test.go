@@ -9,8 +9,8 @@ import (
 // v0.6.3 用户定版：免费不要默认全局。没勾虚拟网卡=系统代理
 // (不加 def1 路由、mihomo 出站绑隧道网卡)，勾了才全局。
 func TestV063FreeSysProxyDefault(t *testing.T) {
-	if version != "0.6.4" {
-		t.Errorf("version=%s want 0.6.4", version)
+	if version < "0.6.5" {
+		t.Errorf("version=%s want 0.6.5", version)
 	}
 	sys, err := buildOpenVPNConfigMode(sampleOvpn, true, 18081, false, false)
 	if err != nil {
