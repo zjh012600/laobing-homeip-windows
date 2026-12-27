@@ -9,7 +9,7 @@ import (
 // v0.6.3 用户定版：免费不要默认全局。没勾虚拟网卡=系统代理
 // (不加 def1 路由、mihomo 出站绑隧道网卡)，勾了才全局。
 func TestV063FreeSysProxyDefault(t *testing.T) {
-	if version < "0.6.5" {
+	if compareVersions(version, "0.6.5") < 0 { // 字符串比大小对 0.6.10 会误判
 		t.Errorf("version=%s want 0.6.5", version)
 	}
 	sys, err := buildOpenVPNConfigMode(sampleOvpn, true, 18081, false, false)
@@ -45,7 +45,7 @@ func TestV063FreeSysProxyDefault(t *testing.T) {
 		t.Errorf("free sysproxy verdict %s %v", v, ok)
 	}
 	main, _ := os.ReadFile("main.go")
-	for _, want := range []string{"freeGlobal := req.Opts.TUN", "freeSysProxyYAML(adapter", "setSystemProxy(true)", "免费连接·系统代理模式（默认）"} {
+	for _, want := range []string{"freeGlobal := req.Opts.TUN", "freeSysProxyYAML(adapter", "setSystemProxy(true, logf)", "免费连接·系统代理模式（默认）"} {
 		if !strings.Contains(string(main), want) {
 			t.Errorf("main.go missing %q", want)
 		}

@@ -10,7 +10,7 @@ import (
 // flex 拉伸的背景形成整列空白，看不见也点不到导航/设置。
 // 修复：左导航 sticky 锁定视口，自身可滚。
 func TestV057NavStickyLocked(t *testing.T) {
-	if version < "0.6.5" {
+	if compareVersions(version, "0.6.5") < 0 {
 		t.Errorf("version=%s want 0.6.5", version)
 	}
 	ui, _ := os.ReadFile("ui.html")

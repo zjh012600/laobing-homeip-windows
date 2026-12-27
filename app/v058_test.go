@@ -9,7 +9,7 @@ import (
 // v0.5.9 一键检验全局：不读系统代理的请求出口 + 网卡路由回读，
 // 大白话判定。假全局（出口对不上/网卡没接管）不许报所有软件都走。
 func TestV058CheckGlobalVerdicts(t *testing.T) {
-	if version < "0.6.5" {
+	if compareVersions(version, "0.6.5") < 0 {
 		t.Errorf("version=%s want 0.6.5", version)
 	}
 	base := globalCheckInput{Connected: true, Mode: "server", Tun: true, ChinaDirect: true,

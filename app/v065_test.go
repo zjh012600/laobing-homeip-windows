@@ -12,7 +12,7 @@ import (
 // 修复：清残留脚本排除本程序在管 PID；WARP 阶段每台开试前查存活。
 
 func TestV065Version(t *testing.T) {
-	if version < "0.6.5" {
+	if compareVersions(version, "0.6.5") < 0 {
 		t.Errorf("version=%s want >=0.6.5", version)
 	}
 }

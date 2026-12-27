@@ -122,25 +122,37 @@ func (k *Kernel) presetAdapterDNS(ctx context.Context, name string) {
 	k.appendLog("openvpn", "[网卡] 专用网卡 "+name+" DNS 已预置 8.8.8.8/1.1.1.1，后续连接省 NETSH 设 DNS")
 }
 
-// cleanupResidualKernels 杀掉本程序 kernels 目录下残留的 openvpn/mihomo
-// 进程 (上次强杀主程序/关窗口时子进程没收干净，会一直占着 wintun
-// 适配器，下一轮 open_tun 必死「already in use」)。只认本目录路径，
-// 用户自己装的 OpenVPN/其它 VPN 不碰。v0.6.5 起排除本程序在管 PID：
-// 免费连接并行准备时它与 StartWarp 同时跑，PowerShell 枚举慢数秒，
-// 旧版会把刚启动探活已通的 usque 当残留杀掉 (2026-12-26 外部反馈)。
-func (k *Kernel) cleanupResidualKernels() {
+// cleanupResidualKernels 杀掉残留的 openvpn/mihomo/usque 进程
+// (上次强杀主程序/关窗口时子进程没收干净，会占着 wintun 适配器
+// 或 7890/9090 端口)。认当前 kernels 目录，也认跨版本目录
+// laobing-homeip-windows*\kernels\ (v0.6.11 旧版孤儿假连接)；
+// 用户自己装的 OpenVPN/其它 VPN 路径不符不碰。v0.6.5 起排除
+// 本程序在管 PID + 15 秒启动闸门：免费连接并行准备时它与
+// StartWarp 同时跑，PowerShell 枚举慢数秒，旧版会把刚启动探活
+// 已通的 usque 当残留杀掉 (2026-12-26 外部反馈)。
+// 返回人话清理行供调用方进连接/启动日志；无残留返回空。
+func (k *Kernel) cleanupResidualKernels() []string {
+	k.cleanupMu.Lock()
+	defer k.cleanupMu.Unlock()
 	script := residualCleanupScript(k.dir, k.managedPIDs())
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", script)
 	hideWindow(cmd)
 	out, err := cmd.CombinedOutput()
-	if err == nil && strings.TrimSpace(string(out)) != "" {
-		k.appendLog("openvpn", "[网卡] 清理残留内核进程（占着虚拟网卡）："+
-			strings.ReplaceAll(strings.TrimSpace(string(out)), "\n", "；"))
-		// 等适配器释放再往下走，立刻 open_tun 仍可能撞上未释放的 ring buffer
-		time.Sleep(1500 * time.Millisecond)
+	if err != nil || strings.TrimSpace(string(out)) == "" {
+		return nil
 	}
+	var lines []string
+	for _, l := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if strings.TrimSpace(l) != "" {
+			lines = append(lines, describeResidualLine(l, k.dir))
+		}
+	}
+	k.appendLog("openvpn", "[网卡] "+strings.Join(lines, "；"))
+	// 等适配器/端口释放再往下走，立刻 open_tun/bind 仍可能撞上未释放的
+	time.Sleep(1500 * time.Millisecond)
+	return lines
 }
 
 // cleanupNetwork 断开/停内核后清路由 (v0.5.0)：强杀 openvpn 不会自己

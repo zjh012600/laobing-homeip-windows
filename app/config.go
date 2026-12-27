@@ -313,7 +313,7 @@ func normalizeOptions(o Options) Options {
 
 func mihomoYAML(proxies []Proxy, o Options) string {
 	var b strings.Builder
-	b.WriteString("# 云上老兵·家宽 Windows 原型 mihomo 配置（自动生成）\n")
+	b.WriteString("# 云上老兵·家宽 Windows mihomo 配置（自动生成）\n")
 	b.WriteString("mixed-port: 7890\nallow-lan: false\nmode: rule\nlog-level: info\nipv6: true\n")
 	b.WriteString("external-controller: 127.0.0.1:9090\n")
 	if o.TUN {

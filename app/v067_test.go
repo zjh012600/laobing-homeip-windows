@@ -18,12 +18,6 @@ import (
 // 无内置种子清单、无落盘缓存，且串行逐源超时、WARP 通了也不用它拉。
 // 修复：六源并行竞速 + 落盘缓存 + 内置种子兜底 + 经 WARP 拉新鲜清单。
 
-func TestV067Version(t *testing.T) {
-	if version != "0.6.7" {
-		t.Errorf("version=%s want 0.6.7", version)
-	}
-}
-
 func TestV067SourcesAlignAndroid(t *testing.T) {
 	joined := strings.Join(vpngateSources, "\n")
 	for _, want := range []string{"ghfast.top", "http://www.vpngate.net"} {

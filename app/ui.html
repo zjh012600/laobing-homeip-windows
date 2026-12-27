@@ -575,7 +575,12 @@ if(st=='done'&&cur.exit_verified){exitBusy=false;
 exitSel=(cur.country_code||'').toUpperCase();renderExit();refresh();return}
 renderExit()}
 exitBusy=false;loadExit();refresh()}
-async function upd(){let d=await j('/api/update');document.getElementById('updres').textContent='最新版 '+d.latest+' 当前 '+d.current}
+async function upd(){let el=document.getElementById('updres');el.textContent='正在检查更新…';
+let d=await j('/api/update');
+if(!d||!d.ok){el.textContent=(d&&d.error)||'检查更新失败，稍后再试';return}
+if(d.has_update){let link=d.download_url||d.release_url;
+el.innerHTML='最新版 '+esc(d.latest)+' 当前 v'+esc(d.current)+' '+(link?'<a class="act" style="display:inline-block;text-decoration:none;padding:6px 14px" href="'+esc(link)+'" target="_blank" rel="noopener">⬇ 下载新版</a> <small class="hint">下载后解压，右键以管理员身份运行新版即可，设置都在</small>':'<small class="hint">去 GitHub 仓库下载新版</small>')}
+else{el.textContent='最新版 '+d.latest+' 当前 v'+d.current+'，已是最新版'}}
 ['tun','sys'].forEach(id=>document.getElementById(id).addEventListener('change',()=>onTunSys(id)));
 ['cn','ks'].forEach(id=>document.getElementById(id).addEventListener('change',savePrefs));
 refresh();

@@ -26,9 +26,14 @@ type connectJob struct {
 	stage   string // 当前阶段一句话 (v0.4.1)：进度卡顶部大字显示，不靠翻日志猜
 	lines   []string
 	result  map[string]any
-	cancel  context.CancelFunc
-	started time.Time
-	done    chan struct{} // 当前 gen 任务真正退出时关闭
+	// startupNotes 启动时的重要行（如残留代理自愈，v0.6.10）：
+	// 立刻进 lines 供未连接时复制，首个连接任务开始时再带上一次，
+	// 不被任务开始清日志吞掉；带过后不再重复。
+	startupNotes   []string
+	startupCarried bool
+	cancel         context.CancelFunc
+	started        time.Time
+	done           chan struct{} // 当前 gen 任务真正退出时关闭
 }
 
 var job = &connectJob{}
@@ -46,6 +51,28 @@ func (j *connectJob) logfFor(gen int64) func(string, ...any) {
 		if len(j.lines) > 200 {
 			j.lines = j.lines[len(j.lines)-200:]
 		}
+	}
+}
+
+// currentLogf 当前 gen 的日志函数（无任务上下文的调用处用，
+// 如 kernel.StopAll 内部关系统代理，日志进当前连接步骤）。
+func (j *connectJob) currentLogf() func(string, ...any) {
+	j.mu.Lock()
+	gen := j.gen
+	j.mu.Unlock()
+	return j.logfFor(gen)
+}
+
+// noteStartup 记一行启动说明：立刻进日志缓冲（没连接也能在
+// 页面/复制日志里看到），并存 pending，首个连接任务开始时带上。
+func (j *connectJob) noteStartup(msg string) {
+	line := time.Now().Format("15:04:05") + " " + msg
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.startupNotes = append(j.startupNotes, line)
+	j.lines = append(j.lines, line)
+	if len(j.lines) > 200 {
+		j.lines = j.lines[len(j.lines)-200:]
 	}
 }
 
@@ -155,6 +182,22 @@ func jobLaunchGen(gen int64, mode string, timeout time.Duration,
 
 	if len(job.lines) == 0 || job.result != nil {
 		job.lines = nil
+	}
+	// 启动说明（如残留代理自愈）带进首个连接任务日志 (v0.6.10)：
+	// 上面清日志时它不在 lines 里就补上，已在（未清）就不重复。
+	if !job.startupCarried && len(job.startupNotes) > 0 {
+		job.startupCarried = true
+		present := map[string]bool{}
+		for _, l := range job.lines {
+			present[l] = true
+		}
+		var carry []string
+		for _, n := range job.startupNotes {
+			if !present[n] {
+				carry = append(carry, n)
+			}
+		}
+		job.lines = append(carry, job.lines...)
 	}
 	job.result = nil
 	job.cancel = cancel

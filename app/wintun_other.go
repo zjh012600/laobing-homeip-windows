@@ -9,7 +9,7 @@ func (k *Kernel) ensureDedicatedAdapter(ctx context.Context, n int) (string, err
 	return dedicatedAdapterName(n), nil
 }
 
-func (k *Kernel) cleanupResidualKernels() {}
+func (k *Kernel) cleanupResidualKernels() []string { return nil }
 
 func (k *Kernel) cleanupNetwork() string { return "路由已清(非Windows跳过)" }
 

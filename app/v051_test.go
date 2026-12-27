@@ -24,7 +24,7 @@ func TestV051ListFold(t *testing.T) {
 			t.Errorf("ui.html 缺 %s", want)
 		}
 	}
-	if version < "0.6.5" {
+	if compareVersions(version, "0.6.5") < 0 {
 		t.Errorf("version=%s want 0.6.5", version)
 	}
 }

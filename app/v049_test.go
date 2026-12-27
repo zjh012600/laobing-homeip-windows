@@ -55,7 +55,7 @@ func TestV049UI(t *testing.T) {
 		!strings.Contains(ui, "diagText()") {
 		t.Error("反馈应链博客反馈页并自动复制版本+日志")
 	}
-	if version < "0.6.5" {
+	if compareVersions(version, "0.6.5") < 0 {
 		t.Errorf("version=%s want 0.6.5", version)
 	}
 }

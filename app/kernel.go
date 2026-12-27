@@ -36,6 +36,8 @@ type Kernel struct {
 	tunLocal        string                   // 免费隧道本端 IP (PUSH_REPLY ifconfig 解析)
 	tunPeer         string                   // 免费隧道对端/网关 IP (系统代理模式加路由用 v0.6.4)
 	extraPIDs       map[int]bool             // 短命子进程 (usque register) PID，清残留同样排除 (v0.6.6)
+	cleanupMu       sync.Mutex               // 清残留脚本串行化：并行枚举快照互踩会误判 (v0.6.11)
+	gateMu          sync.Mutex               // 端口闸门串行化：启动清理与连接闸门不竞态 (v0.6.11)
 }
 
 // freePort 找一个空闲本地端口 (绑 0 让系统分配)，残留进程占了旧口也不撞
@@ -159,9 +161,12 @@ func (k *Kernel) managedPIDs() []int {
 }
 
 // residualCleanupScript 清残留内核的 PowerShell 脚本 (纯函数，桌面可测)。
-// 只杀 kernels 目录下启动超过15秒的 openvpn/mihomo/usque，排除在管 PID。
+// 只杀启动超过15秒的 openvpn/mihomo/usque，排除在管 PID；路径认当前
+// kernels 目录，也认跨版本目录 laobing-homeip-windows*\kernels\
+// (v0.6.11：旧版目录孤儿占 7890/9090，只匹配当前目录漏杀假连接)。
 // 15秒闸门防并行竞态：注册中的 usque.exe 不在 procs 登记里，PID 快照
 // 赶不上时靠启动时间兜底 (2026-12-26 反馈 16:51/11:33 注册被误杀)。
+// 输出每行 tab 分隔：进程名 PID 路径，供日志明说清了哪个残留。
 func residualCleanupScript(dir string, excludePIDs []int) string {
 	esc := strings.ReplaceAll(dir, "'", "''")
 	exclude := ""
@@ -174,10 +179,26 @@ func residualCleanupScript(dir string, excludePIDs []int) string {
 	}
 	return fmt.Sprintf(
 		"Get-CimInstance Win32_Process | Where-Object { $_.CreationDate -lt (Get-Date).AddSeconds(-15) -and $_.ExecutablePath -and "+
-			"$_.ExecutablePath.StartsWith('%s', 'OrdinalIgnoreCase') -and "+
+			"($_.ExecutablePath.StartsWith('%s', 'OrdinalIgnoreCase') -or "+
+			"$_.ExecutablePath -match 'laobing-homeip-windows[^\\\\]*\\\\kernels\\\\') -and "+
 			"$_.Name -in 'openvpn.exe','mihomo.exe','usque.exe'%s } | "+
-			"ForEach-Object { Write-Output ($_.Name + ' pid=' + $_.ProcessId); "+
+			"ForEach-Object { Write-Output ($_.Name + \"`t\" + $_.ProcessId + \"`t\" + $_.ExecutablePath); "+
 			"Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }", esc, exclude)
+}
+
+// describeResidualLine 把清理脚本一行输出 (名/PID/路径) 说成人话：
+// 旧版目录的残留明说，免得用户以为清的是当前版。
+func describeResidualLine(line, currentDir string) string {
+	f := strings.SplitN(strings.TrimSpace(line), "\t", 3)
+	if len(f) < 3 {
+		return "清理残留内核进程：" + strings.TrimSpace(line)
+	}
+	name, path := strings.TrimSpace(f[0]), strings.TrimSpace(f[2])
+	if d := normalizeWinPath(currentDir); d != "" &&
+		!strings.HasPrefix(normalizeWinPath(path), d) {
+		return fmt.Sprintf("清理旧版目录残留内核 %s（%s，上次没退干净）", name, path)
+	}
+	return fmt.Sprintf("清理残留内核 %s（上次没退干净）", name)
 }
 
 func (k *Kernel) stop(name string) {
@@ -456,7 +477,11 @@ func (k *Kernel) startWarpSocks(ctx context.Context, logf func(string, ...any)) 
 	return fmt.Errorf("WARP前置探活不通：%v；日志：%s", lastErr, k.logTail("usque"))
 }
 
-func (k *Kernel) StartMihomo(ctx context.Context, yaml string) error {
+// StartMihomo 起 mihomo 前先过端口闸门 (v0.6.11)：清跨目录残留、
+// 确认 7890/9090 释放、异物占口明说不启动；启动后扫 bind error
+// 并核 7890 属主是自家新进程，才算内核起来——旧版只 waitPort，
+// 孤儿占口时秒过、靠孤儿验活报已连上，假连接。
+func (k *Kernel) StartMihomo(ctx context.Context, yaml string, logf func(string, ...any)) error {
 	cfg := filepath.Join(k.dir, "config.yaml")
 	if err := os.WriteFile(cfg, []byte(yaml), 0o600); err != nil {
 		return err
@@ -464,13 +489,77 @@ func (k *Kernel) StartMihomo(ctx context.Context, yaml string) error {
 	if _, err := os.Stat(k.path("mihomo")); err != nil {
 		return fmt.Errorf("mihomo 内核未就位")
 	}
+	k.stopProcess("mihomo") // 上一候选的在管 mihomo 先停，闸门只面对残留/异物
+	if err := k.ensureMihomoPortsFree(ctx, logf); err != nil {
+		return err
+	}
 	if err := k.start("mihomo", "-d", k.dir, "-f", cfg); err != nil {
 		return err
 	}
-	if !waitPortCtx(ctx, 7890, 10*time.Second) {
-		return fmt.Errorf("mihomo 没起来（虚拟网卡模式需右键以管理员运行）：%s", k.logTail("mihomo"))
+	k.mu.Lock()
+	ourPID := 0
+	if c := k.procs["mihomo"]; c != nil && c.Process != nil {
+		ourPID = c.Process.Pid
 	}
-	return nil
+	k.mu.Unlock()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			k.stopProcess("mihomo")
+			return ctx.Err()
+		}
+		if mihomoBindError(k.logSegment("mihomo")) {
+			k.stopProcess("mihomo")
+			return fmt.Errorf("mihomo 端口被占没起来（7890/9090 bind 失败，多半旧版残留还没退干净），已停下不靠别人的端口验活：%s",
+				k.logTail("mihomo"))
+		}
+		if k.exited("mihomo") {
+			return fmt.Errorf("mihomo 没起来（虚拟网卡模式需右键以管理员运行）：%s", k.logTail("mihomo"))
+		}
+		if portDialable(mihomoProxyPort) {
+			owners, qerr := queryPortOwners(ctx)
+			if qerr == nil && len(owners) > 0 {
+				ours := false
+				for _, o := range owners {
+					if o.PID == ourPID {
+						ours = true
+					}
+				}
+				if !ours {
+					k.stopProcess("mihomo")
+					return fmt.Errorf("7890 端口在听的不是刚启动的内核（是 %s），已停下不报假通",
+						describeOwner(owners[0]))
+				}
+				// 属主确认是自家新进程，再扫一遍 bind (9090 可能晚一步报)
+				time.Sleep(400 * time.Millisecond)
+				if mihomoBindError(k.logSegment("mihomo")) {
+					k.stopProcess("mihomo")
+					return fmt.Errorf("mihomo 端口被占没起来（7890/9090 bind 失败），已停下不靠别人的端口验活：%s",
+						k.logTail("mihomo"))
+				}
+				return nil
+			}
+			// 属主查不到：等日志落定扫 bind，无 bind 才放行
+			time.Sleep(600 * time.Millisecond)
+			if mihomoBindError(k.logSegment("mihomo")) {
+				k.stopProcess("mihomo")
+				return fmt.Errorf("mihomo 端口被占没起来（7890/9090 bind 失败），已停下不靠别人的端口验活：%s",
+					k.logTail("mihomo"))
+			}
+			if !k.exited("mihomo") {
+				return nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			k.stopProcess("mihomo")
+			return ctx.Err()
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+	k.stopProcess("mihomo")
+	return fmt.Errorf("mihomo 没起来（虚拟网卡模式需右键以管理员运行）：%s", k.logTail("mihomo"))
 }
 
 // buildOpenVPNConfig 生成免费节点配置。
@@ -1198,38 +1287,11 @@ func (k *Kernel) StopAll() {
 		k.stop(name)
 	}
 	k.stopForwarder()
-	k.cleanupResidualKernels() // usque/openvpn/mihomo 残留全清 (含占端口的)
+	for _, line := range k.cleanupResidualKernels() { // usque/openvpn/mihomo 残留全清 (含跨目录占端口的)
+		job.currentLogf()("🧹 %s", line)
+	}
 	k.cleanupNetwork()
 	setSystemProxy(false)
-}
-
-// 系统代理真实现：HKCU Internet Settings + 通知刷新
-func setSystemProxy(enable bool) string {
-	if runtime.GOOS != "windows" {
-		return "非Windows跳过系统代理"
-	}
-	key := `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`
-	en := "0"
-	if enable {
-		en = "1"
-	}
-	for _, args := range [][]string{
-		{"add", key, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", en, "/f"},
-		{"add", key, "/v", "ProxyServer", "/t", "REG_SZ", "/d", "127.0.0.1:7890", "/f"},
-		{"add", key, "/v", "ProxyOverride", "/t", "REG_SZ", "/d", "<local>", "/f"},
-	} {
-		c := exec.Command("reg", args...)
-		hideWindow(c)
-		c.Run()
-	}
-	// 刷新 WinINet 设置
-	c := exec.Command("rundll32", "wininet.dll,InternetSetOption")
-	hideWindow(c)
-	c.Run()
-	if enable {
-		return "系统代理已开（浏览器走当前节点）"
-	}
-	return "系统代理已关"
 }
 
 func parseTrace(b []byte) (map[string]string, error) {

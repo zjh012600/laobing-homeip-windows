@@ -1,4 +1,4 @@
-// 云上老兵·家宽 Windows 原型 v0.1
+// 云上老兵·家宽 Windows
 // 双模式骨架：免费连接(VPNGate+WARP前置) / 服务器配对(五协议+切出口)
 // UI 内嵌网页 + 本地API + 系统托盘；内核 mihomo/usque 子进程
 package main
@@ -32,7 +32,7 @@ var iconICO []byte
 //go:embed icon.png
 var iconPNG []byte
 
-const version = "0.6.7"
+const version = "0.6.11"
 const listen = "127.0.0.1:18089"
 
 type State struct {
@@ -643,7 +643,11 @@ func runConnect(ctx context.Context, logf, stagef func(string, ...any), req conn
 	var notes []string
 	kernel.StopAll()
 	if req.Mode != "free" {
-		kernel.cleanupResidualKernels() // 残留 openvpn/mihomo 占着网卡先清 (v0.4.3)
+		// 服务器/导入连接前清残留 (含跨版本目录孤儿，v0.6.11)；
+		// StartMihomo 前还有端口闸门兜底确认释放
+		for _, line := range kernel.cleanupResidualKernels() {
+			logf("🧹 %s", line)
+		}
 	}
 	if req.Mode == "free" {
 		// v0.6.3 用户定版：免费不要默认全局。勾虚拟网卡=全局，
@@ -679,7 +683,9 @@ func runConnect(ctx context.Context, logf, stagef func(string, ...any), req conn
 		go func() { warpCh <- kernel.StartWarp(ctx, logf) }()
 		prepCh := make(chan struct{}, 1)
 		go func() {
-			kernel.cleanupResidualKernels()
+			for _, line := range kernel.cleanupResidualKernels() {
+				logf("🧹 %s", line)
+			}
 			// 网卡确认+DNS 预置提前做，试节点时 ensure 直接命中缓存
 			if _, err := kernel.ensureDedicatedAdapter(ctx, 1); err != nil {
 				logf("⚠️ 虚拟网卡预备没成（%v），连节点时再试", err)
@@ -855,7 +861,7 @@ func runConnect(ctx context.Context, logf, stagef func(string, ...any), req conn
 						kernel.stop("openvpn")
 						continue
 					}
-					if err := kernel.StartMihomo(ctx, freeSysProxyYAML(adapter, req.Opts.ChinaDirect)); err != nil {
+					if err := kernel.StartMihomo(ctx, freeSysProxyYAML(adapter, req.Opts.ChinaDirect), logf); err != nil {
 						lastErr = fmt.Errorf("系统代理口没起来：%v", err)
 						logf("✗ %v，换下一台", lastErr)
 						kernel.stop("mihomo")
@@ -896,7 +902,7 @@ func runConnect(ctx context.Context, logf, stagef func(string, ...any), req conn
 					continue
 				}
 				if !freeGlobal {
-					setSystemProxy(true)
+					setSystemProxy(true, logf)
 				}
 				st.mu.Lock()
 				st.Connected, st.Mode, st.Since, st.Country, st.ExitIP = true, "free", time.Now(), n.CountryShort, exit["ip"]
@@ -1005,7 +1011,7 @@ func runConnect(ctx context.Context, logf, stagef func(string, ...any), req conn
 				"notes": notes}
 		}
 		yaml := mihomoYAML(ordered, req.Opts)
-		if err := kernel.StartMihomo(ctx, yaml); err != nil {
+		if err := kernel.StartMihomo(ctx, yaml, logf); err != nil {
 			lastErr = err
 			logf("✗ 内核没起来：%v，换下一个", err)
 			continue
@@ -1024,7 +1030,7 @@ func runConnect(ctx context.Context, logf, stagef func(string, ...any), req conn
 			logf("✅ %s", detail)
 		}
 		if req.Opts.SysProxy && !req.Opts.TUN {
-			setSystemProxy(true)
+			setSystemProxy(true, logf)
 		}
 		// 验活：经代理回读出口，通了才算已连接
 		logf("内核起来了，验出口…")
@@ -1222,20 +1228,6 @@ func apiDisconnect(w http.ResponseWriter, r *http.Request) {
 		"detail": "✅ 已断开：内核/路由/系统代理已清，现在是直连"})
 }
 
-func apiUpdate(w http.ResponseWriter, r *http.Request) {
-	resp, err := http.Get("https://api.github.com/repos/zjh012600/laobing-homeip-app/releases/latest")
-	if err != nil {
-		jsonOut(w, map[string]any{"ok": false})
-		return
-	}
-	defer resp.Body.Close()
-	var rel struct {
-		TagName string `json:"tag_name"`
-	}
-	json.NewDecoder(resp.Body).Decode(&rel)
-	jsonOut(w, map[string]any{"ok": true, "latest": rel.TagName, "current": version})
-}
-
 func openBrowser() {
 	url := "http://" + listen
 	switch runtime.GOOS {
@@ -1248,6 +1240,13 @@ func openBrowser() {
 	}
 }
 
+// startupFailMessage 本地界面（127.0.0.1:18089）起不来时的弹窗文案。
+func startupFailMessage(err error) string {
+	return "云上老兵·家宽 没能启动本地界面（" + listen + " 被占用或被拦截）。\n\n" +
+		"多半是旧版还在运行：先看系统托盘有没有「家宽」图标，有就从托盘打开主窗口，或退出旧版后再开本版。\n\n" +
+		"错误：" + fmt.Sprint(err)
+}
+
 func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -1258,7 +1257,8 @@ func main() {
 		w.Header().Set("Content-Type", "image/png")
 		w.Write(iconPNG)
 	})
-	loadState() // 恢复配对服务器/节点/开关/上次Tab
+	loadState()         // 恢复配对服务器/节点/开关/上次Tab
+	healResidualProxy() // 启动自愈：清上次杀进程/崩溃残留的系统代理 (v0.6.8)
 	mux.HandleFunc("/api/status", apiStatus)
 	mux.HandleFunc("/api/prefs", apiPrefs)
 	mux.HandleFunc("/api/select-server", apiSelectServer)
@@ -1281,16 +1281,35 @@ func main() {
 	mux.HandleFunc("/api/import", apiPair)
 	mux.HandleFunc("/api/update", apiUpdate)
 	go func() {
+		var lastErr error
 		for i := 0; i < 60; i++ {
 			ln, err := net.Listen("tcp", listen)
 			if err == nil {
-				http.Serve(ln, mux)
+				// 本实例拿到 UI 端口才清残留内核 (v0.6.11)：双开时
+				// 拿不到端口的实例不清理，不误杀对方正在用的内核。
+				// 清理行与代理自愈同通道进复制日志；无残留不刷屏。
+				go func() {
+					note := func(format string, args ...any) {
+						job.noteStartup(fmt.Sprintf(format, args...))
+					}
+					if err := kernel.ensureMihomoPortsFree(context.Background(), note); err != nil &&
+						err != errPortManaged {
+						note("⚠️ 启动清残留没清干净：%v，连接时会再清一次", err)
+					}
+				}()
+				if serr := http.Serve(ln, mux); serr != nil {
+					showStartupError(startupFailMessage(serr))
+				}
 				return
 			}
+			lastErr = err
 			time.Sleep(500 * time.Millisecond)
 		}
+		// v0.6.9 起主 exe 是 GUI 子系统（不弹黑窗口），stdout 无处可去：
+		// 本地界面起不来必须弹窗明说，不能让用户对着死页面猜。
+		showStartupError(startupFailMessage(lastErr))
 	}()
-	fmt.Println("云上老兵·家宽 Windows 原型", version, "http://"+listen)
+	fmt.Println("云上老兵·家宽 Windows", version, "http://"+listen)
 
 	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
 		systray.Run(func() {

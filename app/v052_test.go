@@ -62,7 +62,7 @@ func TestV052UI(t *testing.T) {
 			t.Errorf("main.go 缺 SSE %s", want)
 		}
 	}
-	if version < "0.6.5" {
+	if compareVersions(version, "0.6.5") < 0 {
 		t.Errorf("version=%s want 0.6.5", version)
 	}
 }

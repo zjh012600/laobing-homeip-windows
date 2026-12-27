@@ -8,7 +8,7 @@ import (
 
 // v0.6.0 虚拟网卡行下加手动验法文案（用户点名写在这里）。
 func TestV060ManualGlobalCheckHint(t *testing.T) {
-	if version < "0.6.5" {
+	if compareVersions(version, "0.6.5") < 0 {
 		t.Errorf("version=%s want 0.6.5", version)
 	}
 	b, err := os.ReadFile("ui.html")
