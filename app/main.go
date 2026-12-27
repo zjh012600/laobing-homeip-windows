@@ -32,7 +32,7 @@ var iconICO []byte
 //go:embed icon.png
 var iconPNG []byte
 
-const version = "0.6.6"
+const version = "0.6.7"
 const listen = "127.0.0.1:18089"
 
 type State struct {
@@ -688,10 +688,23 @@ func runConnect(ctx context.Context, logf, stagef func(string, ...any), req conn
 		}()
 		nr := <-nodesCh
 		nodes, src, err := nr.nodes, nr.src, nr.err
+		warpErr := <-warpCh
+		<-prepCh
+		// v0.6.7：直连清单没拉到新鲜的（只剩本地缓存/内置种子兜底，
+		// 或兜底都坏了），但 WARP 前置已通——改经 WARP 出口拉一份
+		// 新鲜清单。2026-12-27 20:47 反馈正是 WARP 已连上、清单
+		// 四源全被拦硬失败；拉不到新鲜的也不怕，兜底清单照样试连。
+		if warpErr == nil && (err != nil || len(nodes) == 0 ||
+			strings.Contains(src, "本地缓存清单") || strings.Contains(src, "内置清单快照")) {
+			logf("直连没拉到新鲜清单，WARP 前置已通，改经 WARP 拉清单…")
+			if wn, wsrc, werr := fetchNodesViaWarp(ctx, kernel.WarpPort()); werr == nil && len(wn) > 0 {
+				nodes, src, err = wn, wsrc, nil
+			} else if err == nil && len(nodes) > 0 {
+				logf("经 WARP 也没拉到新鲜清单，先用兜底清单试连")
+			}
+		}
 		if err != nil || len(nodes) == 0 {
-			<-warpCh
-			<-prepCh
-			return map[string]any{"ok": false, "error": "免费节点清单拉取失败：" + fmt.Sprint(err)}
+			return map[string]any{"ok": false, "error": "免费节点清单拉取失败：六个来源和本地兜底都没拿到清单，检查网络后重试"}
 		}
 		// 节点预选 (v0.4.8)：点选/上次连通排第一，其次 443 端口节点
 		// (WARP 连非 443 全超时，真机实锤)，同 /24 打散，近期
@@ -718,8 +731,6 @@ func runConnect(ctx context.Context, logf, stagef func(string, ...any), req conn
 		// 两阶段：WARP前置优先，整阶段不通回退直连再试一轮 (安卓版同口径；
 		// v0.3.1 只试 WARP 一条路，WARP 挂了免费连接必挂)
 		phases := []bool{false}
-		warpErr := <-warpCh
-		<-prepCh
 		if ctx.Err() != nil {
 			return map[string]any{"ok": false, "error": "已取消或超时"}
 		}

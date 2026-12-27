@@ -2,12 +2,15 @@ package main
 
 import (
 	"context"
+	_ "embed"
 	"encoding/base64"
 	"encoding/csv"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -15,12 +18,25 @@ import (
 )
 
 // VPNGate 免费节点池（源与安卓版一致：官方优先，镜像兜底）
+// v0.6.7 对齐安卓六源：补 ghfast 加速镜像 + http 官方源。此前 Windows
+// 只有四源，2026-12-27 20:47 反馈用户网络四源全被拦、清单拉取失败
+// 硬退出（WARP 前置其实已通），安卓靠六源+种子+缓存没这问题。
 var vpngateSources = []string{
 	"https://www.vpngate.net/api/iphone/",
 	"https://zjh012600.github.io/laobing-homeip/vpngate.csv",
 	"https://cdn.jsdelivr.net/gh/zjh012600/laobing-homeip@main/mirror/vpngate.csv",
+	"https://ghfast.top/https://raw.githubusercontent.com/zjh012600/laobing-homeip/main/mirror/vpngate.csv",
 	"https://raw.githubusercontent.com/zjh012600/laobing-homeip/main/mirror/vpngate.csv",
+	"http://www.vpngate.net/api/iphone/",
 }
+
+// 内置种子清单快照（v0.6.7，安卓 seed.csv 同法）：在线全拉不到时
+// 兜底照样能试连，不再硬失败。快照 2026-12-27 镜像 98 台。
+//
+//go:embed seed.csv
+var seedCSV string
+
+const seedSnapshotDate = "2026-12-27"
 
 type Node struct {
 	Host, IP, Country, CountryShort string
@@ -173,34 +189,144 @@ func probeFreeNodeTCP(n Node) int64 {
 	return time.Since(start).Milliseconds()
 }
 
-// fetchNodesCtx 拉清单带上下文：取消/超时立刻停，不等四源轮完
-func fetchNodesCtx(ctx context.Context) ([]Node, string, error) {
-	// 10分钟缓存：官方源慢/被限时不让每次连接都等一轮四源超时
-	if len(nodeCache) > 0 && time.Since(nodeCacheAt) < 10*time.Minute {
-		return nodeCache, nodeCacheSrc, nil
+// nodesDiskCachePath 上次拉到的清单落盘位置（stateDir，跨版本不丢）
+func nodesDiskCachePath() string {
+	return filepath.Join(stateDir(), "nodes.csv")
+}
+
+// saveNodesDiskCache 拉到新清单就落盘，下次在线全被拦时兜底
+func saveNodesDiskCache(body string) {
+	dir := stateDir()
+	if os.MkdirAll(dir, 0o755) != nil {
+		return
 	}
-	client := &http.Client{Timeout: 8 * time.Second}
-	var lastErr error
+	tmp := nodesDiskCachePath() + ".tmp"
+	if os.WriteFile(tmp, []byte(body), 0o600) == nil {
+		os.Rename(tmp, nodesDiskCachePath())
+	}
+}
+
+// loadNodesFallback 在线全失败时兜底：本地缓存清单优先（标年龄），
+// 没有就用内置种子快照。安卓 loadSeedOrCache 同口径。
+func loadNodesFallback() ([]Node, string, bool) {
+	if b, err := os.ReadFile(nodesDiskCachePath()); err == nil && len(b) > 10000 {
+		if nodes, err := parseVPNGateCSV(string(b)); err == nil && len(nodes) >= 10 {
+			label := "本地缓存清单（在线没拉到，先用上次的照样试连）"
+			if fi, err := os.Stat(nodesDiskCachePath()); err == nil {
+				if h := int(time.Since(fi.ModTime()).Hours()); h >= 1 {
+					label = fmt.Sprintf("本地缓存清单（%d小时前，在线没拉到，先用上次的照样试连）", h)
+				}
+			}
+			return nodes, label, true
+		}
+	}
+	if nodes, err := parseVPNGateCSV(seedCSV); err == nil && len(nodes) >= 10 {
+		return nodes, "内置清单快照 " + seedSnapshotDate + "（在线没拉到，先用内置的照样试连）", true
+	}
+	return nil, "", false
+}
+
+// fetchNodesRace 六源并行竞速，先解析成功者胜、其余取消。
+// 此前串行逐源 8 秒超时：国内网络前几源被拦时，用户要干等
+// 24 秒才轮到能通的镜像，六源全拦要等 48 秒才报错。
+// transport 非 nil 时经它出站（经 WARP socks 拉清单用）。
+func fetchNodesRace(ctx context.Context, transport *http.Transport) ([]Node, string, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type res struct {
+		nodes []Node
+		src   string
+		body  string
+		err   error
+	}
+	ch := make(chan res, len(vpngateSources))
+	client := &http.Client{Timeout: 10 * time.Second}
+	if transport != nil {
+		client.Transport = transport
+	}
 	for _, src := range vpngateSources {
+		go func(src string) {
+			req, _ := http.NewRequestWithContext(ctx, "GET", src, nil)
+			resp, err := client.Do(req)
+			if err != nil {
+				ch <- res{err: err}
+				return
+			}
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+			resp.Body.Close()
+			nodes, err := parseVPNGateCSV(string(body))
+			if err != nil || len(nodes) < 10 {
+				ch <- res{err: fmt.Errorf("%s 解析失败", src)}
+				return
+			}
+			ch <- res{nodes: nodes, src: src, body: string(body)}
+		}(src)
+	}
+	var lastErr error
+	for range vpngateSources {
+		r := <-ch
+		if r.err == nil {
+			saveNodesDiskCache(r.body)
+			nodeCache, nodeCacheAt, nodeCacheSrc = r.nodes, time.Now(), r.src
+			return r.nodes, r.src, nil
+		}
+		lastErr = r.err
 		if ctx.Err() != nil {
 			return nil, "", ctx.Err()
 		}
-		req, _ := http.NewRequestWithContext(ctx, "GET", src, nil)
-		resp, err := client.Do(req)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		body, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		nodes, err := parseVPNGateCSV(string(body))
-		if err == nil && len(nodes) > 0 {
-			nodeCache, nodeCacheAt, nodeCacheSrc = nodes, time.Now(), src
-			return nodes, src, nil
-		}
-		lastErr = fmt.Errorf("%s 解析失败", src)
 	}
 	return nil, "", lastErr
+}
+
+// fetchNodesViaWarp 经已通的 WARP 前置 socks 拉清单（v0.6.7）：
+// 直连六源全被拦、但 WARP 已连上时（2026-12-27 20:47 反馈正是
+// 这种），清单改走 WARP 出口拉，不让「WARP 通了却没清单」硬失败。
+func fetchNodesViaWarp(ctx context.Context, socksPort int) ([]Node, string, error) {
+	if socksPort <= 0 {
+		return nil, "", fmt.Errorf("WARP 本地口未就绪")
+	}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, portStr, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			port, err := strconv.Atoi(portStr)
+			if err != nil {
+				return nil, err
+			}
+			return dialViaSocks5(socksPort, host, port)
+		},
+	}
+	nodes, src, err := fetchNodesRace(ctx, transport)
+	if err != nil {
+		return nil, "", err
+	}
+	return nodes, src + "（经WARP拉取）", nil
+}
+
+// fetchNodesCtx 拉清单带上下文：取消/超时立刻停。
+// 在线六源竞速全失败时回退本地缓存/内置种子，不再硬报错
+// （种子都解析不了才真失败，那是打包坏了）。
+func fetchNodesCtx(ctx context.Context) ([]Node, string, error) {
+	// 10分钟缓存：官方源慢/被限时不让每次连接都等一轮竞速超时
+	if len(nodeCache) > 0 && time.Since(nodeCacheAt) < 10*time.Minute {
+		return nodeCache, nodeCacheSrc, nil
+	}
+	nodes, src, err := fetchNodesRace(ctx, nil)
+	if err == nil {
+		return nodes, src, nil
+	}
+	if ctx.Err() != nil {
+		return nil, "", ctx.Err()
+	}
+	if fb, label, ok := loadNodesFallback(); ok {
+		// 兜底清单也进内存缓存 10 分钟，免得每次连接都等一轮全超时；
+		// 刷新按钮 fetchNodesForce 会清缓存真拉
+		nodeCache, nodeCacheAt, nodeCacheSrc = fb, time.Now(), label
+		return fb, label, nil
+	}
+	return nil, "", fmt.Errorf("免费节点清单拉取失败（六个来源都没通，本地也没有可用清单）：检查网络后重试")
 }
 
 func parseVPNGateCSV(text string) ([]Node, error) {
@@ -213,6 +339,9 @@ func parseVPNGateCSV(text string) ([]Node, error) {
 	}
 	r := csv.NewReader(strings.NewReader(strings.Join(lines, "\n")))
 	r.FieldsPerRecord = -1
+	// VPNGate 的 Message 字段会出现裸引号 (如 recommend "vpngate.dnc.ne.jp")，
+	// 严格 CSV 解析会整表报错、清单全灭；安卓是逗号直切免疫，这里放宽
+	r.LazyQuotes = true
 	recs, err := r.ReadAll()
 	if err != nil || len(recs) < 2 {
 		return nil, fmt.Errorf("csv 空")
