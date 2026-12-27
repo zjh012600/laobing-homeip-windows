@@ -394,7 +394,7 @@ func measureLatencyStream(ctx context.Context, proxies []Proxy, emit func(string
 	wg.Wait()
 }
 
-// measureLatency 五协议同口径测速：主显到服务器延时，真连接验证另标 (v0.5.2)
+// measureLatency 六协议同口径测速：主显到服务器延时，真连接验证另标 (v0.5.2)
 func measureLatency(ctx context.Context, proxies []Proxy) map[string]latencyResult {
 	out := map[string]latencyResult{}
 	var mu sync.Mutex

@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-// 订阅链接解析五协议（与安卓版同口径）+ mihomo 配置生成
+// 订阅链接解析六协议（与安卓版同口径）+ mihomo 配置生成
 type Proxy struct {
 	Name, Type, Server  string
 	Port                int
@@ -32,11 +32,12 @@ type Proxy struct {
 	Cipher      string // VMess
 	TLS         bool   // VMess tls 字段
 	// 导入链接扩展 (v0.3.3)：ss 插件 / 通用
-	Plugin     string // ss plugin: obfs / v2ray-plugin
-	PluginMode string
-	PluginHost string
-	PluginPath string
-	PluginTLS  bool
+	Plugin      string // ss plugin: obfs / v2ray-plugin
+	PluginMode  string
+	PluginHost  string
+	PluginPath  string
+	PluginTLS   bool
+	HttpUpgrade bool // VLESS HTTPUpgrade: mihomo network:ws + v2ray-http-upgrade
 }
 
 // str 取 VMess JSON 字符串字段, 缺失返回空 (避免 fmt.Sprint(nil)="<nil>")
@@ -362,6 +363,11 @@ func mihomoYAML(proxies []Proxy, o Options) string {
 			if network == "" {
 				network = "tcp"
 			}
+			// mihomo 口径: HTTPUpgrade = network: ws + v2ray-http-upgrade: true
+			hu := p.HttpUpgrade || network == "httpupgrade"
+			if hu {
+				network = "ws"
+			}
 			fmt.Fprintf(&b, "    network: %s\n", network)
 			if network == "ws" {
 				path := p.Path
@@ -369,6 +375,9 @@ func mihomoYAML(proxies []Proxy, o Options) string {
 					path = "/"
 				}
 				fmt.Fprintf(&b, "    ws-opts:\n      path: %q\n", path)
+				if hu {
+					b.WriteString("      v2ray-http-upgrade: true\n")
+				}
 				if p.Host != "" {
 					fmt.Fprintf(&b, "      headers:\n        Host: %q\n", p.Host)
 				}
@@ -390,7 +399,9 @@ func mihomoYAML(proxies []Proxy, o Options) string {
 					fp = "chrome"
 				}
 				fmt.Fprintf(&b, "    client-fingerprint: %s\n", fp)
-				if p.Insecure {
+				if p.PinSHA256 != "" {
+					fmt.Fprintf(&b, "    fingerprint: %s\n", p.PinSHA256)
+				} else if p.Insecure {
 					b.WriteString("    skip-cert-verify: true\n")
 				}
 			}

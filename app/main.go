@@ -1,5 +1,5 @@
 // 云上老兵·家宽 Windows
-// 双模式骨架：免费连接(VPNGate+WARP前置) / 服务器配对(五协议+切出口)
+// 双模式骨架：免费连接(VPNGate+WARP前置) / 服务器配对(六协议+切出口)
 // UI 内嵌网页 + 本地API + 系统托盘；内核 mihomo/usque 子进程
 package main
 
@@ -32,7 +32,7 @@ var iconICO []byte
 //go:embed icon.png
 var iconPNG []byte
 
-const version = "0.6.11"
+const version = "0.6.12"
 const listen = "127.0.0.1:18089"
 
 type State struct {
@@ -590,6 +590,7 @@ type connectReq struct {
 	SelectedGroup string
 	FreeIP        string // 点选的免费节点 IP，空=一键自动选
 	GroupFilter   string
+	HomeOnly      bool // 一键连最快（家宽）(v0.6.12)：只在家宽出口节点里选，直连不参与
 	Opts          Options
 }
 
@@ -944,6 +945,19 @@ func runConnect(ctx context.Context, logf, stagef func(string, ...any), req conn
 	}
 	if len(scope) == 0 {
 		return map[string]any{"ok": false, "error": "先粘贴订阅链接或节点链接导入"}
+	}
+	if req.HomeOnly && req.Selected == "" {
+		home := scope[:0:0]
+		for _, n := range scope {
+			if !serverDirectExit(n.Group.kind(), n.Proxy) {
+				home = append(home, n)
+			}
+		}
+		if len(home) == 0 {
+			return map[string]any{"ok": false, "error": "当前筛选里没有家宽节点（都是直连），换个组或先配对自己的服务器"}
+		}
+		logf("🏠 一键连最快（家宽）：只在 %d 个家宽节点里选，直连节点不参与", len(home))
+		scope = home
 	}
 	stagef("【服务器】开始连接（筛选范围 %d 个）…", len(scope))
 	// 候选顺序：手动点行只试该行 (按分组+节点名定位，跨组同名不串)；

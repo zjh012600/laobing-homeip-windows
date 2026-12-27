@@ -12,8 +12,8 @@ import (
 // 并核属主、启动拿到 UI 端口后清一次。
 
 func TestV071Version(t *testing.T) {
-	if version != "0.6.11" {
-		t.Errorf("version=%s want 0.6.11", version)
+	if version != "0.6.12" {
+		t.Errorf("version=%s want 0.6.12", version)
 	}
 }
 

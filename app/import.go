@@ -165,6 +165,9 @@ func parseClashYAML(raw string) ([]Proxy, int, bool) {
 			if h := yamlMap(ws, "headers"); h != nil {
 				p.Host = yamlStr(h, "Host", "host")
 			}
+			if yamlBool(ws, "v2ray-http-upgrade") {
+				p.HttpUpgrade = true
+			}
 		}
 		if g := yamlMap(m, "grpc-opts"); g != nil {
 			p.Path = yamlStr(g, "grpc-service-name")
