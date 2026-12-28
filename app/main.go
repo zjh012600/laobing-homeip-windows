@@ -32,7 +32,7 @@ var iconICO []byte
 //go:embed icon.png
 var iconPNG []byte
 
-const version = "0.6.13"
+const version = "0.6.15"
 const listen = "127.0.0.1:18089"
 
 type State struct {
@@ -98,16 +98,25 @@ type nodeRow struct {
 	Port               int
 	GroupID, GroupName string
 	Kind               string
-	DirectWarn         bool // 服务器直连：出口是服务器IP，不是家宽 (v0.3.10 列表标红)
-	CanClone           bool // 能套 CF，可克隆改优选 (v0.6.13 内测)
-	Host               string
+	DirectWarn         bool   // 服务器直连：出口是服务器IP，不是家宽 (v0.3.10 列表标红)
+	CanClone           bool   // 能套 CF，可克隆改优选 (v0.6.13 内测)
+	CFDomain           string // 源节点自带的橙云域名（面板预填），克隆弹窗优先预填 (v0.6.14)
+	CloneAddr          string // 克隆弹窗入口下拉预选值，空=手填 (v0.6.15)
+	CloneCustom        string // 预选为手填时填入的原入口地址 (v0.6.15)
+	Cloned             bool   // 本地克隆行，删除确认文案与订阅行不同 (v0.6.15)
+}
+
+func nodeRowOf(kind string, p Proxy) nodeRow {
+	addr, custom := clonePreselect(p)
+	return nodeRow{Name: p.Name, Type: p.Type, Server: p.Server, Port: p.Port,
+		Kind: kind, DirectWarn: serverDirectExit(kind, p), CanClone: canClonePreferred(p),
+		CFDomain: p.Host, CloneAddr: addr, CloneCustom: custom, Cloned: p.Cloned}
 }
 
 func rowsOf(kind string, proxies []Proxy) []nodeRow {
 	rows := []nodeRow{}
 	for _, p := range proxies {
-		rows = append(rows, nodeRow{Name: p.Name, Type: p.Type, Server: p.Server, Port: p.Port,
-			Kind: kind, DirectWarn: serverDirectExit(kind, p), CanClone: canClonePreferred(p), Host: p.Host})
+		rows = append(rows, nodeRowOf(kind, p))
 	}
 	return rows
 }
@@ -119,14 +128,23 @@ func groupsPayload() []map[string]any {
 	out := []map[string]any{}
 	for i, g := range st.Servers {
 		rows := []nodeRow{}
-		for _, px := range g.Proxies {
-			rows = append(rows, nodeRow{Name: px.Name, Type: px.Type, Server: px.Server,
-				Port: px.Port, GroupID: g.ID, GroupName: g.displayName(), Kind: g.kind(),
-				DirectWarn: serverDirectExit(g.kind(), px), CanClone: canClonePreferred(px), Host: px.Host})
+		for _, px := range g.visibleProxies() {
+			row := nodeRowOf(g.kind(), px)
+			row.GroupID, row.GroupName = g.ID, g.displayName()
+			rows = append(rows, row)
+		}
+		// 本机删除隐藏的订阅节点：组头「恢复已删除节点」逐条找回
+		deleted := []map[string]any{}
+		for _, px := range g.deletedProxies() {
+			deleted = append(deleted, map[string]any{
+				"Name": px.Name, "Type": px.Type, "Server": px.Server,
+				"Port": px.Port, "Key": nodeTombstoneKey(px)})
 		}
 		out = append(out, map[string]any{
 			"id": g.ID, "name": g.displayName(), "kind": g.kind(), "domain": g.Domain,
-			"count": len(g.Proxies), "active": i == st.Active, "rows": rows, "updatable": g.updatable(),
+			"count": len(rows), "active": i == st.Active, "rows": rows, "updatable": g.updatable(),
+			"cf_domain":     g.CFDomain, // 本组记住的橙云域名，克隆弹窗预填 (v0.6.14)
+			"deleted_count": len(deleted), "deleted_rows": deleted,
 		})
 	}
 	return out
@@ -147,7 +165,8 @@ func scopedNodesLocked(filter string) []scopedNode {
 		if filter != "" && filter != "all" && g.ID != filter {
 			continue
 		}
-		for _, px := range g.Proxies {
+		// 本机删除隐藏的节点不测速、不参与一键连最快 (v0.6.15)
+		for _, px := range g.visibleProxies() {
 			out = append(out, scopedNode{GroupIndex: i, Group: g, Proxy: px})
 		}
 	}
@@ -186,12 +205,15 @@ func apiStatus(w http.ResponseWriter, r *http.Request) {
 	groups := groupsPayload()
 	total := 0
 	for _, g := range st.Servers {
-		total += len(g.Proxies)
+		total += len(g.visibleProxies())
 	}
 	domain, activeKind := "", ""
+	activeRows := []nodeRow{}
 	if len(st.Servers) > 0 && st.Active < len(st.Servers) {
-		domain = st.Servers[st.Active].displayName()
-		activeKind = st.Servers[st.Active].kind()
+		active := st.Servers[st.Active]
+		domain = active.displayName()
+		activeKind = active.kind()
+		activeRows = rowsOf(activeKind, active.visibleProxies())
 	}
 	jobRun, jobMode, jobGen := jobSnapshot()
 	jsonOut(w, map[string]any{
@@ -205,7 +227,7 @@ func apiStatus(w http.ResponseWriter, r *http.Request) {
 		"free_selected": st.FreeSelectedIP, "free_current": st.FreeCurrentIP, "free_last": st.FreeLastIP,
 		"groups": groups, "servers": groups, "domain": domain,
 		"filter": st.GroupFilter, "list_open": st.ListOpen,
-		"rows": rowsOf(activeKind, st.Proxies),
+		"rows": activeRows,
 	})
 }
 
@@ -299,7 +321,7 @@ func apiSelectServer(w http.ResponseWriter, r *http.Request) {
 	st.mu.Unlock()
 	saveState()
 	jsonOut(w, map[string]any{"ok": true, "domain": cur.displayName(), "groups": groups,
-		"filter": cur.ID, "rows": rowsOf(cur.kind(), cur.Proxies)})
+		"filter": cur.ID, "rows": rowsOf(cur.kind(), cur.visibleProxies())})
 }
 
 // apiRenameGroup 改组名 (订阅名不好认时自己改，刷新订阅不覆盖)
@@ -384,13 +406,14 @@ func apiUpdateGroup(w http.ResponseWriter, r *http.Request) {
 	st.mu.Lock()
 	groups, filter := groupsPayload(), st.GroupFilter
 	idx := groupIndexLocked(req.ID)
-	name := ""
+	name, count := "", 0
 	if idx >= 0 {
 		name = st.Servers[idx].displayName()
+		count = len(st.Servers[idx].visibleProxies())
 	}
 	st.mu.Unlock()
 	jsonOut(w, map[string]any{"ok": true, "groups": groups, "filter": filter,
-		"name": name, "count": len(res.Proxies), "skipped": res.Skipped})
+		"name": name, "count": count, "skipped": res.Skipped})
 }
 
 // 更新订阅串行锁 (v0.5.4)：连点/全部更新不并发拉同一组
@@ -417,7 +440,7 @@ func refreshOneGroup(id string) refreshResult {
 	}
 	g := st.Servers[idx]
 	st.mu.Unlock()
-	res := refreshResult{ID: id, Name: g.displayName(), OldCount: len(g.Proxies)}
+	res := refreshResult{ID: id, Name: g.displayName(), OldCount: len(g.visibleProxies())}
 	if !g.updatable() {
 		res.Error = "这一组是单节点链接导入的，没有订阅可更新；链接换了去设置页「编辑」粘新链接"
 		return res
@@ -581,8 +604,8 @@ func apiPair(w http.ResponseWriter, r *http.Request) {
 	groups := groupsPayload()
 	g := st.Servers[idx]
 	st.mu.Unlock()
-	jsonOut(w, map[string]any{"ok": true, "count": len(res.Proxies), "skipped": res.Skipped,
-		"rows": rowsOf(res.Kind, res.Proxies), "domain": g.displayName(), "name": g.displayName(),
+	jsonOut(w, map[string]any{"ok": true, "count": len(g.visibleProxies()), "skipped": res.Skipped,
+		"rows": rowsOf(g.kind(), g.visibleProxies()), "domain": g.displayName(), "name": g.displayName(),
 		"kind": g.kind(), "group_id": g.ID, "groups": groups, "filter": g.ID})
 }
 
@@ -667,6 +690,14 @@ func runConnect(ctx context.Context, logf, stagef func(string, ...any), req conn
 			return map[string]any{"ok": false,
 				"error": "免费连接要建隧道网卡：请关掉本程序，右键图标选「以管理员身份运行」再点一键连接",
 				"notes": notes}
+		}
+		// 内核预检 (2026-12-28 11:32 反馈)：openvpn 缺失时免费连接
+		// 整条路不通，开连前直接明说，不拉清单逐台空试。usque/mihomo/
+		// tapctl 缺失各有回退 (直连/全局/旧网卡行为)，只随清单报出。
+		if missing := kernel.missingKernelFiles("openvpn", "usque", "mihomo", "tapctl"); !kernel.Available()["openvpn"] {
+			hint := missingKernelHint(missing)
+			logf("❌ %s", hint)
+			return map[string]any{"ok": false, "error": hint, "notes": notes}
 		}
 		// 并行准备 (v0.4.7 提速)：拉清单 / WARP 注册探活 / 清残留+网卡
 		// 确认+DNS 预置三条线同时跑，不再串行叠加 (真机串行约 26 秒，
@@ -962,6 +993,12 @@ func runConnect(ctx context.Context, logf, stagef func(string, ...any), req conn
 		scope = home
 	}
 	stagef("【服务器】开始连接（筛选范围 %d 个）…", len(scope))
+	// 内核预检：mihomo 缺失时逐个候选都会「内核没起来」，开连前明说一次
+	if missing := kernel.missingKernelFiles("mihomo"); len(missing) > 0 {
+		hint := missingKernelHint(missing)
+		logf("❌ %s", hint)
+		return map[string]any{"ok": false, "error": hint, "notes": notes}
+	}
 	// 候选顺序：手动点行只试该行 (按分组+节点名定位，跨组同名不串)；
 	// 一键连接在当前筛选范围 (所有/某一组) 内按握手整圈排序逐个试 (安卓口径)
 	uniq := uniqueScopedProxies(scope)
@@ -1052,8 +1089,15 @@ func runConnect(ctx context.Context, logf, stagef func(string, ...any), req conn
 		logf("内核起来了，验出口…")
 		exit, err := probeViaProxy(ctx)
 		if err != nil {
-			lastErr = fmt.Errorf("%s · %s 出口不通：%v", cand.Group.displayName(), cand.Proxy.Name, err)
-			logf("✗ 出口不通，换下一个")
+			// 内核日志里有明确报错 (如 Wendy 的 501 CONNECT) 时
+			// 翻译成大白话显示，别只报「出口不通」
+			if hint := explainExitFailure(kernel.logTailN("mihomo", 40)); hint != "" {
+				lastErr = fmt.Errorf("%s · %s 出口不通：%s", cand.Group.displayName(), cand.Proxy.Name, hint)
+				logf("✗ 出口不通：%s，换下一个", hint)
+			} else {
+				lastErr = fmt.Errorf("%s · %s 出口不通：%v", cand.Group.displayName(), cand.Proxy.Name, err)
+				logf("✗ 出口不通，换下一个")
+			}
 			kernel.StopAll()
 			continue
 		}
@@ -1297,6 +1341,9 @@ func main() {
 	mux.HandleFunc("/api/import", apiPair)
 	mux.HandleFunc("/api/update", apiUpdate)
 	mux.HandleFunc("/api/clone-node", apiCloneNode)
+	mux.HandleFunc("/api/delete-node", apiDeleteNode)
+	mux.HandleFunc("/api/restore-nodes", apiRestoreNodes)
+	mux.HandleFunc("/api/cf-domain-sync", apiCFDomainSync)
 	go func() {
 		var lastErr error
 		for i := 0; i < 60; i++ {

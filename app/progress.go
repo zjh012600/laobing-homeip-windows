@@ -76,6 +76,17 @@ func (j *connectJob) noteStartup(msg string) {
 	}
 }
 
+// note 记一行与连接任务无关的说明（如橙云域名同步结果，v0.6.14）：
+// 进进度日志缓冲，页面日志与一键复制里都看得到。
+func (j *connectJob) note(format string, args ...any) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.lines = append(j.lines, time.Now().Format("15:04:05")+" "+fmt.Sprintf(format, args...))
+	if len(j.lines) > 200 {
+		j.lines = j.lines[len(j.lines)-200:]
+	}
+}
+
 // stagefFor 阶段播报：既进进度行，也更新顶部阶段大字。
 // v0.4.0 真机教训：10:40 usque 连上、10:42:49 openvpn 直连节点，
 // 光看内核日志尾巴分不清是 WARP 阶段没生效还是已回退直连

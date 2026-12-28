@@ -245,6 +245,7 @@ document.querySelectorAll('.nav div').forEach(d=>d.classList.remove('on'));(el||
 renderBig();refreshStatusText();if(restored)savePrefs()}
 async function j(u,o){let r=await fetch(u,o);return r.json()}
 let latCache={};
+let showDeleted={}; // 哪几组展开了「恢复已删除节点」清单
 // v0.5.2 文案防慢误会：主显到服务器延时(日常快慢)，整圈改名真连接验证
 // 并弱化+注明含出口绕到谷歌——811ms 是绕圈总账，不是打开网页的延时
 function latText(v){if(!v)return'测速中…';
@@ -319,24 +320,51 @@ let gk='grp:'+g.id;let open=(gk in listOpen)?(listOpen[gk]?' open':''):((gfilter
 return '<details class="grp"'+open+'><summary onclick="listToggle(\'grp:'+g.id+'\',this)">'+groupIcon(g.kind)+' '+(flagForName(g.name)?flagForName(g.name)+' ':'')+esc(g.name)+' <small>'+g.count+' 个节点'+
 (g.domain&&g.domain!=g.name?' · '+esc(g.domain):'')+(g.kind=='panel'?' · 我的服务器':' · 导入')+(q?' · 搜到 '+rows.length+' 个':' · 默认显示10行')+'</small>'+
 (g.updatable?'<button class="ghost refbtn" title="更新订阅（按存的链接重拉节点，组名/筛选/折叠保留）" onclick="refreshGroup(event,\''+g.id+'\')">🔄 更新订阅</button>':'')+
+(g.deleted_count?'<button class="ghost refbtn" onclick="toggleDeleted(event,\''+g.id+'\')">↩ 恢复已删除节点（'+g.deleted_count+'）</button>':'')+
 moreBtn('grp:'+g.id,rows.length)+'</summary><div class="grprows">'+
 shown.map(x=>{let cur=conn.connected&&conn.mode=='server'&&conn.selected==x.r.Name&&conn.selected_group==g.id;
 return '<div class="sw row'+(x.r.DirectWarn?' direct':'')+(cur?' cur':'')+'" onclick="connectNode(\''+g.id+'\','+x.i+')"><span>'+
 (cur?'● 当前已连 ':'👉 点我连接 ')+flagForName(x.r.Name)+' '+esc(stripFlagEmoji(x.r.Name))+
 '<br><small>'+esc(x.r.Type)+' · '+esc(x.r.Server)+':'+x.r.Port+' · <span id="lat-'+g.id+'-'+x.i+'">'+latText(latCache[g.id+'|'+x.r.Name])+'</span></small>'+
-(x.r.DirectWarn?'<br><span class="warn">⚠️ 出口是服务器IP，不是家宽</span>':'')+'</span>'+(x.r.CanClone?'<button class="ghost" onclick="openClonePreferred(event,\''+g.id+'\','+x.i+')">克隆改优选</button>':'')+'</div>'}).join('')+
-'</div></details>'}).join('');
+(x.r.DirectWarn?'<br><span class="warn">⚠️ 出口是服务器IP，不是家宽</span>':'')+'</span>'+(x.r.CanClone?'<button class="ghost" onclick="openClonePreferred(event,\''+g.id+'\','+x.i+')">克隆改优选</button>':'')+
+'<button class="danger" onclick="deleteNodeUI(event,\''+g.id+'\','+x.i+')">删除</button></div>'}).join('')+
+'</div></details>'+deletedPanel(g)}).join('');
 if(keys.length)j('/api/latency',{method:'POST',body:JSON.stringify({GroupFilter:gfilter,Keys:keys})}).then(l=>{
 Object.assign(latCache,l.latency||{});
 vis.forEach(g=>(g.rows||[]).forEach((r,i)=>{let e=document.getElementById('lat-'+g.id+'-'+i);
 if(e)e.innerHTML=latText(latCache[g.id+'|'+r.Name])}))})}
 
+// 单条删除 (v0.6.15)：克隆行真删除；订阅行只在本机删除隐藏，
+// 更新订阅不回来，组头「恢复已删除节点」可逐条/全部找回。
+function deletedPanel(g){if(!g.deleted_count||!showDeleted[g.id])return'';
+return '<div class="hint" style="margin:4px 0 10px;padding:10px;border:1px dashed #bbb;border-radius:10px">已在本机删除 '+g.deleted_count+' 条（面板/订阅里还在，只是这台电脑不显示）：'+
+(g.deleted_rows||[]).map((r,i)=>'<div style="display:flex;align-items:center;gap:8px;margin-top:6px"><span>'+esc(r.Name)+' <small>'+esc(r.Type)+' · '+esc(r.Server)+':'+r.Port+'</small></span><button class="ghost" onclick="restoreNodeUI(event,\''+g.id+'\','+i+')">恢复</button></div>').join('')+
+'<div style="margin-top:8px"><button class="ghost" onclick="restoreNodeUI(event,\''+g.id+'\',-1)">恢复全部</button></div></div>'}
+function toggleDeleted(ev,gid){ev.preventDefault();ev.stopPropagation();showDeleted[gid]=!showDeleted[gid];renderRows()}
+async function deleteNodeUI(ev,gid,i){ev.preventDefault();ev.stopPropagation();
+let g=groups.find(x=>x.id==gid);if(!g||!g.rows[i])return;let r=g.rows[i];
+if(conn.connected&&conn.mode=='server'&&conn.selected==r.Name&&conn.selected_group==gid){
+alert('这条正在连接，先断开连接再删除');return}
+let warn=r.Cloned?'确定删除「'+r.Name+'」？\n\n这是本地克隆的节点，删了更新订阅不会回来，要用得重新克隆。'
+:'确定删除「'+r.Name+'」？\n\n只在本机删除，面板/订阅里还在；更新订阅也不会回来。想找回，点组头「恢复已删除节点」。';
+if(!confirm(warn))return;
+let d=await j('/api/delete-node',{method:'POST',body:JSON.stringify({GroupID:gid,Name:r.Name,Type:r.Type,Server:r.Server,Port:r.Port})});
+if(d.ok){pruneLatCache(d.groups);renderGroups(d.groups,d.filter);refresh();
+toast(d.cloned?'🗑 已删除「'+d.name+'」，更新订阅不会回来'
+:'🗑 已在本机删除「'+d.name+'」，面板/订阅里还在，更新订阅也不会回来；想找回点组头「恢复已删除节点」')}
+else alert('删除失败：'+d.error)}
+async function restoreNodeUI(ev,gid,i){ev.preventDefault();ev.stopPropagation();
+let g=groups.find(x=>x.id==gid);if(!g)return;
+let key=i<0?'':((g.deleted_rows||[])[i]||{}).Key||'';
+let d=await j('/api/restore-nodes',{method:'POST',body:JSON.stringify({GroupID:gid,Key:key})});
+if(d.ok){renderGroups(d.groups,d.filter);refresh();toast('↩ 已恢复 '+d.restored+' 条节点')}
+else alert('恢复失败：'+d.error)}
 async function setFilter(id){gfilter=id;
 await j('/api/prefs',{method:'POST',body:JSON.stringify({Tab:mode,Opts:opts(),GroupFilter:id})});
 renderGroups(groups,id)}
 function renderGroupMgr(){let el=document.getElementById('groupmgr');if(!el)return;
 if(!groups.length){el.innerHTML='<p class="hint">还没有组，先在上面配对或导入</p>';return}
-el.innerHTML=groups.map(g=>'<div class="grpmgr"><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><span>'+groupIcon(g.kind)+' '+(flagForName(g.name)?flagForName(g.name)+' ':'')+'<b>'+esc(g.name)+'</b> <small class="hint">'+g.count+' 个节点'+(g.domain&&g.domain!=g.name?' · '+esc(g.domain):'')+(g.kind=='panel'?' · 我的服务器配对':' · 导入')+'</small></span><span class="acts">'+(g.updatable?'<button class="ghost" onclick="refreshGroup(event,\''+g.id+'\')">🔄 更新订阅</button>':'<button class="ghost" disabled title="单节点链接导入的，没有订阅可更新">🔄 无订阅可更新</button>')+'<button class="ghost" onclick="editGroup(\''+g.id+'\')">✏️ 编辑</button><button class="danger" onclick="deleteGroupUI(\''+g.id+'\')">🗑 删除整组</button></span></div>'+
+el.innerHTML=groups.map(g=>'<div class="grpmgr"><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><span>'+groupIcon(g.kind)+' '+(flagForName(g.name)?flagForName(g.name)+' ':'')+'<b>'+esc(g.name)+'</b> <small class="hint">'+g.count+' 个节点'+(g.domain&&g.domain!=g.name?' · '+esc(g.domain):'')+(g.kind=='panel'?' · 我的服务器配对':' · 导入')+(g.deleted_count?' · 已在本机删除 '+g.deleted_count+' 条（服务器页组头可恢复）':'')+'</small></span><span class="acts">'+(g.updatable?'<button class="ghost" onclick="refreshGroup(event,\''+g.id+'\')">🔄 更新订阅</button>':'<button class="ghost" disabled title="单节点链接导入的，没有订阅可更新">🔄 无订阅可更新</button>')+'<button class="ghost" onclick="editGroup(\''+g.id+'\')">✏️ 编辑</button><button class="danger" onclick="deleteGroupUI(\''+g.id+'\')">🗑 删除整组</button></span></div>'+
 '<div class="grpedit" id="editor-'+g.id+'" style="display:none"><label class="hint">组名</label><input type="text" id="editname-'+g.id+'" value="'+esc(g.name)+'"><label class="hint">新链接（订阅/配对/节点链接，粘贴后点保存会重新拉取并替换这组节点；留空只改名，旧链接不回显）</label><textarea id="edittext-'+g.id+'" rows="3" placeholder="把新链接粘贴到这里，留空只改名"></textarea><p style="margin:8px 0 0"><button class="act" onclick="saveGroup(\''+g.id+'\')">保存</button> <button class="ghost" onclick="editGroup(\''+g.id+'\')">取消</button> <span class="hint" id="editres-'+g.id+'"></span></p></div></div>').join('')}
 function editGroup(id){let e=document.getElementById('editor-'+id);if(e)e.style.display=e.style.display=='none'?'':'none'}
 async function saveGroup(id){let res=document.getElementById('editres-'+id);res.textContent='保存中…（改链接要重新拉取，稍等）';
@@ -611,32 +639,46 @@ box.innerHTML=lines;refresh();
 }catch(e){box.style.background='#ffebee';box.style.color='#b71c1c';box.innerHTML='<b>❌ 检验请求失败</b><br>'+esc(''+e)}
 b.disabled=false;b.textContent='🔍 检验全局'}
 </script>
-<div id="clonemodal" style="display:none;position:fixed;inset:0;background:#0008;z-index:99;align-items:center;justify-content:center"><div style="background:#fff;border-radius:14px;padding:20px;width:420px;max-width:92vw">
+<div id="clonemodal" style="display:none;position:fixed;inset:0;background:#0008;z-index:99;align-items:center;justify-content:center"><div style="background:#fff;border-radius:14px;padding:20px;width:440px;max-width:92vw">
 <h3 style="margin:0 0 8px">克隆改优选</h3><p class="hint" id="clonesrc"></p>
-<label class="hint">入口地址（老兵优选域名，或手填）</label><br>
+<label class="hint">入口地址（老兵优选，或手填）</label><br>
 <select id="cloneaddr" style="width:100%;padding:9px;margin:4px 0 8px"></select>
 <input id="clonecustom" type="text" placeholder="手填入口域名（选了手填才用）" style="width:96%;padding:9px;margin-bottom:8px;display:none">
-<label class="hint">Host / SNI：填你自己的橙云域名</label><br>
-<input id="clonehost" type="text" placeholder="例如 cf.你的域名" style="width:96%;padding:9px;margin:4px 0 6px">
-<p class="hint">端口自动带（VMess 2086 / HTTPUpgrade 2087），凭据不变。优选只换入口，出口还是源站。</p>
-<p><button class="act" onclick="cloneSave()">存成新节点</button> <button class="ghost" onclick="cloneClose()">取消</button> <span class="hint" id="cloneres"></span></p></div></div>
+<label class="hint">你的橙云域名（只填一次，之后自动记住）</label><br>
+<input id="clonedomain" type="text" placeholder="例如 cf.你的域名" style="width:96%;padding:9px;margin:4px 0 6px">
+<p class="hint">就是你在 Cloudflare 开了橙色云朵的那个域名。填一次就记住，下次克隆自动填好；自己服务器的组还会同步到面板，手机等其它设备也不用再填。优选只换入口，出口还是你的服务器，端口自动带好。</p>
+<p><button class="act" onclick="cloneSave(false)">存成新节点</button> <button class="act" onclick="cloneSave(true)">一键生成优选（lb1–lb8）</button> <button class="ghost" onclick="cloneClose()">取消</button></p>
+<p><span class="hint" id="cloneres"></span></p></div></div>
 <script>
 let cloneCtx=null;
 // 函数名不能叫 cloneNode：内联 onclick 作用域里按钮元素自带的
 // Node.cloneNode 方法会遮住全局函数，点了静默无反应还冒泡到行连接
 // (2026-12-28 真机实证)。同理内联处理函数名避开元素/DOM 自有属性名。
 function openClonePreferred(ev,gid,i){ev.stopPropagation();let g=groups.find(x=>x.id==gid);if(!g)return;let r=g.rows[i];cloneCtx={gid:gid,name:r.Name};
-document.getElementById('clonesrc').textContent='复制「'+r.Name+'」，只改入口和 Host';
+document.getElementById('clonesrc').textContent='复制「'+r.Name+'」，只改入口，出口还是你的服务器';
 let sel=document.getElementById('cloneaddr');sel.innerHTML=[1,2,3,4,5,6,7,8].map(n=>'<option value="lb'+n+'.nishuonishuo.ccwu.cc">lb'+n+'.nishuonishuo.ccwu.cc</option>').join('')+'<option value="">手填…</option>';
 sel.onchange=()=>{document.getElementById('clonecustom').style.display=sel.value?'none':'block'};
-document.getElementById('clonecustom').style.display='none';
-document.getElementById('clonehost').value=r.Host||'';
+// 入口预选跟源节点走：已是 lb 入口选它自己，手填入口选手填带回原地址，直连默认 lb1
+sel.value=(r.CloneAddr!==undefined?r.CloneAddr:'lb1.nishuonishuo.ccwu.cc');
+let custom=document.getElementById('clonecustom');custom.value=r.CloneCustom||'';
+custom.style.display=sel.value?'none':'block';
+// 预填优先级：节点自带（面板已填好）> 本组记住的 > 空，面板预填组零填写只选入口
+document.getElementById('clonedomain').value=r.CFDomain||g.cf_domain||'';
 document.getElementById('cloneres').textContent='';
 document.getElementById('clonemodal').style.display='flex'}
 function cloneClose(){document.getElementById('clonemodal').style.display='none'}
-async function cloneSave(){if(!cloneCtx)return;let addr=document.getElementById('cloneaddr').value||document.getElementById('clonecustom').value.trim();
-let host=document.getElementById('clonehost').value.trim();let res=document.getElementById('cloneres');res.textContent='保存中…';
-let d=await j('/api/clone-node',{method:'POST',body:JSON.stringify({GroupID:cloneCtx.gid,Name:cloneCtx.name,Address:addr,Host:host})});
-if(d.ok){cloneClose();toast('✅ 已克隆「'+d.name+'」，在列表里测速连接');renderGroups(d.groups,d.filter);refresh()}
+// 橙云域名写回面板是异步的：克隆先完成，结果回来再弹提示，不挡使用
+async function pollCFDomainSync(){for(let i=0;i<30;i++){await new Promise(r=>setTimeout(r,1500));
+try{let d=await j('/api/cf-domain-sync');if(d.notice){toast(d.notice);return}if(!d.pending)return}catch(e){return}}}
+async function cloneSave(all){if(!cloneCtx)return;let addr=document.getElementById('cloneaddr').value||document.getElementById('clonecustom').value.trim();
+let domain=document.getElementById('clonedomain').value.trim();let res=document.getElementById('cloneres');
+if(!domain){res.textContent='先填你的橙云域名（只填一次，之后自动记住），再生成';document.getElementById('clonedomain').focus();return}
+res.textContent=all?'正在生成 lb1–lb8…':'保存中…';
+let d=await j('/api/clone-node',{method:'POST',body:JSON.stringify({GroupID:cloneCtx.gid,Name:cloneCtx.name,Address:addr,Domain:domain,All:!!all})});
+if(d.ok){cloneClose();
+toast(d.duplicate?('这个入口已经有了「'+d.name+'」，没有重复生成')
+:all?('✅ 已生成 '+d.added+' 条优选'+(d.skipped?'（已有的 '+d.skipped+' 条跳过）':'')+'，在列表里测速排序')
+:('✅ 已克隆「'+d.name+'」，橙云域名已记住，下次自动填；在列表里测速连接'));
+renderGroups(d.groups,d.filter);refresh();if(d.sync_pending)pollCFDomainSync()}
 else res.textContent='失败：'+d.error}
 </script></body></html>

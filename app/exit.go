@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -56,12 +57,27 @@ func panelBaseToken() (string, string, bool) {
 	if !ok {
 		return "", "", false
 	}
+	return panelBaseTokenForGroup(g)
+}
+
+// panelBaseTokenForGroup 从某一组的配对链接里提取面板地址与凭据
+// (v0.6.14 橙云域名写回按组走，不借当前筛选组)。导入组没有。
+func panelBaseTokenForGroup(g SavedServer) (string, string, bool) {
+	if g.kind() != "panel" {
+		return "", "", false
+	}
 	m := subLinkRe.FindStringSubmatch(strings.TrimSpace(g.SubURL))
 	if m == nil {
 		return "", "", false
 	}
 	return m[1], m[2], true
 }
+
+// panelStatusError 面板已应答但状态码不对 (404/400/429 等)：
+// 换不校验证书再发一遍只会重复请求（写回/切换都是 POST），不重试。
+type panelStatusError struct{ code int }
+
+func (e *panelStatusError) Error() string { return fmt.Sprintf("HTTP %d", e.code) }
 
 // panelHTTP 面板请求；自签证书面板兜底跳过校验 (用户自己的服务器，安卓同口径)
 func panelHTTP(method, url, body string) ([]byte, error) {
@@ -90,13 +106,18 @@ func panelHTTP(method, url, body string) ([]byte, error) {
 		defer resp.Body.Close()
 		b, _ := io.ReadAll(resp.Body)
 		if resp.StatusCode >= 400 {
-			return nil, fmt.Errorf("HTTP %d %s", resp.StatusCode, strings.TrimSpace(string(b)))
+			// 不带响应体进错误：可能回显用户填的域名等，日志要打码
+			return nil, &panelStatusError{code: resp.StatusCode}
 		}
 		return b, nil
 	}
 	b, err := do(false)
 	if err != nil {
-		return do(true)
+		var se *panelStatusError
+		if errors.As(err, &se) {
+			return nil, err // 面板已应答，状态码不对不重复发
+		}
+		return do(true) // 自签证书等连接层失败才兜底重试
 	}
 	return b, nil
 }

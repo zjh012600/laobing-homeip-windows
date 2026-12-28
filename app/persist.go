@@ -25,6 +25,12 @@ type SavedServer struct {
 	Domain  string
 	SubURL  string
 	Proxies []Proxy
+	// CFDomain 用户填过的橙云域名 (v0.6.14)：按组记住，克隆改优选时
+	// 自动预填；随整份状态加密落盘，更新订阅/重启后还在。
+	CFDomain string
+	// Deleted 本机删除的订阅节点墓碑 (v0.6.15，标识见 delete.go)：
+	// 随整份状态加密落盘，更新订阅后同标识不复活，可在组头恢复。
+	Deleted []string
 }
 
 func (g SavedServer) displayName() string {
@@ -210,14 +216,17 @@ func upsertGroup(name, kind, domain, subURL string, proxies []Proxy) int {
 		sameSub := subURL != "" && g.SubURL == subURL
 		samePanel := kind == "panel" && g.kind() == "panel" && domain != "" && g.Domain == domain
 		if sameSub || samePanel {
-			g.Domain, g.SubURL, g.Proxies, g.Kind = domain, subURL, proxies, kind
+			// 重新粘同一链接等于更新订阅：克隆行保留、本机删除的
+			// 订阅节点不复活 (v0.6.15)，记住的橙云域名也不丢。
+			g.Domain, g.SubURL, g.Kind = domain, subURL, kind
+			g.Proxies = mergeRefreshedProxies(g, proxies)
 			if !g.Renamed {
 				g.Name = uniqueGroupNameLocked(name, i)
 			}
 			st.Servers[i] = g
 			st.Active = i
 			st.GroupFilter = g.ID
-			st.Proxies, st.SubURL = proxies, subURL
+			st.Proxies, st.SubURL = g.Proxies, subURL
 			return i
 		}
 	}
@@ -303,18 +312,9 @@ func replaceGroupInPlace(id, name string, res importResult) bool {
 		return false
 	}
 	g := st.Servers[idx]
-	// 克隆改优选节点不在订阅里，更新订阅时保留并入新列表 (v0.6.13 内测)
-	merged := append([]Proxy(nil), res.Proxies...)
-	taken := map[string]bool{}
-	for _, px := range merged {
-		taken[px.Name] = true
-	}
-	for _, px := range g.Proxies {
-		if px.Cloned && !taken[px.Name] {
-			merged = append(merged, px)
-		}
-	}
-	g.Kind, g.Domain, g.SubURL, g.Proxies = res.Kind, res.Domain, res.Stored, merged
+	// 克隆行保留、本机删除的订阅节点不复活 (mergeRefreshedProxies)
+	g.Proxies = mergeRefreshedProxies(g, res.Proxies)
+	g.Kind, g.Domain, g.SubURL = res.Kind, res.Domain, res.Stored
 	if n := strings.TrimSpace(name); n != "" {
 		g.Name = uniqueGroupNameLocked(n, idx)
 		g.Renamed = true
@@ -323,10 +323,10 @@ func replaceGroupInPlace(id, name string, res importResult) bool {
 	st.Active = idx
 	st.GroupFilter = g.ID
 	st.Proxies, st.SubURL = g.Proxies, g.SubURL
-	// 选中节点若已不在新清单里，清掉免得指向空气
+	// 选中节点若已不在新清单里（或被本机删除隐藏），清掉免得指向空气
 	if st.SelectedGroup == id {
 		found := false
-		for _, px := range g.Proxies {
+		for _, px := range g.visibleProxies() {
 			if px.Name == st.Selected {
 				found = true
 			}
@@ -366,25 +366,17 @@ func refreshGroupInPlace(id string, res importResult) (oldCount, newCount int, o
 		return 0, 0, false
 	}
 	g := st.Servers[idx]
-	oldCount = len(g.Proxies)
-	merged := append([]Proxy(nil), res.Proxies...)
-	taken := map[string]bool{}
-	for _, px := range merged {
-		taken[px.Name] = true
-	}
-	for _, px := range g.Proxies {
-		if px.Cloned && !taken[px.Name] {
-			merged = append(merged, px)
-		}
-	}
-	g.Kind, g.Domain, g.SubURL, g.Proxies = res.Kind, res.Domain, res.Stored, merged
+	oldCount = len(g.visibleProxies())
+	// 克隆行保留、本机删除的订阅节点不复活 (mergeRefreshedProxies)
+	g.Proxies = mergeRefreshedProxies(g, res.Proxies)
+	g.Kind, g.Domain, g.SubURL = res.Kind, res.Domain, res.Stored
 	st.Servers[idx] = g
 	if st.Active == idx {
 		st.Proxies, st.SubURL = g.Proxies, g.SubURL
 	}
 	if st.SelectedGroup == id && !(st.Connected && st.Mode == "server") {
 		found := false
-		for _, px := range g.Proxies {
+		for _, px := range g.visibleProxies() {
 			if px.Name == st.Selected {
 				found = true
 			}
@@ -393,7 +385,8 @@ func refreshGroupInPlace(id string, res importResult) (oldCount, newCount int, o
 			st.Selected, st.SelectedGroup = "", ""
 		}
 	}
-	// newCount 报合并后总数（含保留的克隆节点），toast 才不会
-	// 显示「7 → 6」误导用户以为克隆行被更新冲掉了。
-	return oldCount, len(merged), true
+	// newCount 报合并后看得见的总数（含保留的克隆节点、扣掉本机
+	// 删除隐藏的），toast 才不会显示「7 → 6」误导用户以为克隆行
+	// 被更新冲掉了，也不会把已删的算回来。
+	return oldCount, len(g.visibleProxies()), true
 }
