@@ -32,7 +32,7 @@ var iconICO []byte
 //go:embed icon.png
 var iconPNG []byte
 
-const version = "0.6.12"
+const version = "0.6.13"
 const listen = "127.0.0.1:18089"
 
 type State struct {
@@ -99,13 +99,15 @@ type nodeRow struct {
 	GroupID, GroupName string
 	Kind               string
 	DirectWarn         bool // 服务器直连：出口是服务器IP，不是家宽 (v0.3.10 列表标红)
+	CanClone           bool // 能套 CF，可克隆改优选 (v0.6.13 内测)
+	Host               string
 }
 
 func rowsOf(kind string, proxies []Proxy) []nodeRow {
 	rows := []nodeRow{}
 	for _, p := range proxies {
 		rows = append(rows, nodeRow{Name: p.Name, Type: p.Type, Server: p.Server, Port: p.Port,
-			Kind: kind, DirectWarn: serverDirectExit(kind, p)})
+			Kind: kind, DirectWarn: serverDirectExit(kind, p), CanClone: canClonePreferred(p), Host: p.Host})
 	}
 	return rows
 }
@@ -120,7 +122,7 @@ func groupsPayload() []map[string]any {
 		for _, px := range g.Proxies {
 			rows = append(rows, nodeRow{Name: px.Name, Type: px.Type, Server: px.Server,
 				Port: px.Port, GroupID: g.ID, GroupName: g.displayName(), Kind: g.kind(),
-				DirectWarn: serverDirectExit(g.kind(), px)})
+				DirectWarn: serverDirectExit(g.kind(), px), CanClone: canClonePreferred(px), Host: px.Host})
 		}
 		out = append(out, map[string]any{
 			"id": g.ID, "name": g.displayName(), "kind": g.kind(), "domain": g.Domain,
@@ -447,12 +449,12 @@ func refreshOneGroup(id string) refreshResult {
 		res.Skipped = imp.Skipped
 		return res
 	}
-	old, ok := refreshGroupInPlace(id, imp)
+	old, newCount, ok := refreshGroupInPlace(id, imp)
 	if !ok {
 		res.Error = "这一组已经不在了，刷新页面看看"
 		return res
 	}
-	res.OK, res.Count, res.OldCount, res.Skipped = true, len(imp.Proxies), old, imp.Skipped
+	res.OK, res.Count, res.OldCount, res.Skipped = true, newCount, old, imp.Skipped
 	return res
 }
 
@@ -1294,6 +1296,7 @@ func main() {
 	mux.HandleFunc("/api/switch-exit", apiSwitchExit)
 	mux.HandleFunc("/api/import", apiPair)
 	mux.HandleFunc("/api/update", apiUpdate)
+	mux.HandleFunc("/api/clone-node", apiCloneNode)
 	go func() {
 		var lastErr error
 		for i := 0; i < 60; i++ {

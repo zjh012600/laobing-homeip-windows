@@ -324,7 +324,7 @@ shown.map(x=>{let cur=conn.connected&&conn.mode=='server'&&conn.selected==x.r.Na
 return '<div class="sw row'+(x.r.DirectWarn?' direct':'')+(cur?' cur':'')+'" onclick="connectNode(\''+g.id+'\','+x.i+')"><span>'+
 (cur?'● 当前已连 ':'👉 点我连接 ')+flagForName(x.r.Name)+' '+esc(stripFlagEmoji(x.r.Name))+
 '<br><small>'+esc(x.r.Type)+' · '+esc(x.r.Server)+':'+x.r.Port+' · <span id="lat-'+g.id+'-'+x.i+'">'+latText(latCache[g.id+'|'+x.r.Name])+'</span></small>'+
-(x.r.DirectWarn?'<br><span class="warn">⚠️ 出口是服务器IP，不是家宽</span>':'')+'</span></div>'}).join('')+
+(x.r.DirectWarn?'<br><span class="warn">⚠️ 出口是服务器IP，不是家宽</span>':'')+'</span>'+(x.r.CanClone?'<button class="ghost" onclick="openClonePreferred(event,\''+g.id+'\','+x.i+')">克隆改优选</button>':'')+'</div>'}).join('')+
 '</div></details>'}).join('');
 if(keys.length)j('/api/latency',{method:'POST',body:JSON.stringify({GroupFilter:gfilter,Keys:keys})}).then(l=>{
 Object.assign(latCache,l.latency||{});
@@ -610,4 +610,33 @@ if(d.adapter)lines+='<br><small>虚拟网卡 '+esc(d.adapter)+'：'+(d.adapter_o
 box.innerHTML=lines;refresh();
 }catch(e){box.style.background='#ffebee';box.style.color='#b71c1c';box.innerHTML='<b>❌ 检验请求失败</b><br>'+esc(''+e)}
 b.disabled=false;b.textContent='🔍 检验全局'}
+</script>
+<div id="clonemodal" style="display:none;position:fixed;inset:0;background:#0008;z-index:99;align-items:center;justify-content:center"><div style="background:#fff;border-radius:14px;padding:20px;width:420px;max-width:92vw">
+<h3 style="margin:0 0 8px">克隆改优选</h3><p class="hint" id="clonesrc"></p>
+<label class="hint">入口地址（老兵优选域名，或手填）</label><br>
+<select id="cloneaddr" style="width:100%;padding:9px;margin:4px 0 8px"></select>
+<input id="clonecustom" type="text" placeholder="手填入口域名（选了手填才用）" style="width:96%;padding:9px;margin-bottom:8px;display:none">
+<label class="hint">Host / SNI：填你自己的橙云域名</label><br>
+<input id="clonehost" type="text" placeholder="例如 cf.你的域名" style="width:96%;padding:9px;margin:4px 0 6px">
+<p class="hint">端口自动带（VMess 2086 / HTTPUpgrade 2087），凭据不变。优选只换入口，出口还是源站。</p>
+<p><button class="act" onclick="cloneSave()">存成新节点</button> <button class="ghost" onclick="cloneClose()">取消</button> <span class="hint" id="cloneres"></span></p></div></div>
+<script>
+let cloneCtx=null;
+// 函数名不能叫 cloneNode：内联 onclick 作用域里按钮元素自带的
+// Node.cloneNode 方法会遮住全局函数，点了静默无反应还冒泡到行连接
+// (2026-12-28 真机实证)。同理内联处理函数名避开元素/DOM 自有属性名。
+function openClonePreferred(ev,gid,i){ev.stopPropagation();let g=groups.find(x=>x.id==gid);if(!g)return;let r=g.rows[i];cloneCtx={gid:gid,name:r.Name};
+document.getElementById('clonesrc').textContent='复制「'+r.Name+'」，只改入口和 Host';
+let sel=document.getElementById('cloneaddr');sel.innerHTML=[1,2,3,4,5,6,7,8].map(n=>'<option value="lb'+n+'.nishuonishuo.ccwu.cc">lb'+n+'.nishuonishuo.ccwu.cc</option>').join('')+'<option value="">手填…</option>';
+sel.onchange=()=>{document.getElementById('clonecustom').style.display=sel.value?'none':'block'};
+document.getElementById('clonecustom').style.display='none';
+document.getElementById('clonehost').value=r.Host||'';
+document.getElementById('cloneres').textContent='';
+document.getElementById('clonemodal').style.display='flex'}
+function cloneClose(){document.getElementById('clonemodal').style.display='none'}
+async function cloneSave(){if(!cloneCtx)return;let addr=document.getElementById('cloneaddr').value||document.getElementById('clonecustom').value.trim();
+let host=document.getElementById('clonehost').value.trim();let res=document.getElementById('cloneres');res.textContent='保存中…';
+let d=await j('/api/clone-node',{method:'POST',body:JSON.stringify({GroupID:cloneCtx.gid,Name:cloneCtx.name,Address:addr,Host:host})});
+if(d.ok){cloneClose();toast('✅ 已克隆「'+d.name+'」，在列表里测速连接');renderGroups(d.groups,d.filter);refresh()}
+else res.textContent='失败：'+d.error}
 </script></body></html>

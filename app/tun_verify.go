@@ -91,7 +91,7 @@ func verifyTunEffectiveWait(ctx context.Context, timeout time.Duration,
 }
 
 func verifyTunOnce(ctx context.Context) error {
-	req, err := http.NewRequestWithContext(ctx, "GET", "http://127.0.0.1:9090/configs", nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", fmt.Sprintf("http://127.0.0.1:%d/configs", kernel.currentPorts().Control), nil)
 	if err != nil {
 		return err
 	}

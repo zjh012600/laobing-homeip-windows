@@ -156,19 +156,10 @@ func killOrphanScript(pid int, name string) string {
 		"else { Write-Output 'skipped' }", pid, esc, pid)
 }
 
-// mihomoBindError 本次启动日志段里有没有 7890/9090 bind 失败：
-// 出现即新内核没真正占住端口，验活通也是靠别人的口，判失败。
+// mihomoBindError 首选口 bind 失败判定 (旧签名保留，实际口判定见
+// ports.go mihomoBindErrorFor)。
 func mihomoBindError(segment string) bool {
-	for _, line := range strings.Split(segment, "\n") {
-		l := strings.ToLower(line)
-		if !strings.Contains(l, "bind") {
-			continue
-		}
-		if strings.Contains(l, "7890") || strings.Contains(l, "9090") {
-			return true
-		}
-	}
-	return false
+	return mihomoBindErrorFor(segment, mihomoPorts{Proxy: mihomoProxyPort, Control: mihomoControlPort})
 }
 
 func portDialable(port int) bool {
@@ -182,11 +173,48 @@ func portDialable(port int) bool {
 
 var errPortManaged = fmt.Errorf("端口已被本程序在管内核占用")
 
-// ensureMihomoPortsFree StartMihomo 前置闸门：清跨目录残留 →
-// 按端口属主定位 7890/9090 占口者 → 自家孤儿杀掉等释放，
-// 异物占口明说失败不启动。刚启动 (<15秒) 的自家进程等满闸门
-// 再清，不与本轮刚启动的进程竞态。无残留不刷日志。
+// parsePortOwnersByPort 同 parsePortOwners 但不按 PID 合并：
+// 选口闸门要知道每个候选口各自的属主 (同一进程占两口也要都认)。
+func parsePortOwnersByPort(out string) []portOwner {
+	var owners []portOwner
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.SplitN(strings.TrimRight(line, "\r"), "\t", 5)
+		if len(f) < 4 {
+			continue
+		}
+		port, err1 := strconv.Atoi(strings.TrimSpace(f[0]))
+		pid, err2 := strconv.Atoi(strings.TrimSpace(f[1]))
+		age, err3 := strconv.Atoi(strings.TrimSpace(f[3]))
+		if err1 != nil || err2 != nil || err3 != nil || pid <= 0 {
+			continue
+		}
+		path := ""
+		if len(f) == 5 {
+			path = strings.TrimSpace(f[4])
+		}
+		owners = append(owners, portOwner{Port: port, PID: pid,
+			Name: strings.TrimSpace(f[2]), AgeSec: age, Path: path})
+	}
+	return owners
+}
+
+// ensureMihomoPortsFree 启动清残留入口 (main 启动时调用)：清残留并
+// 选定实际端口存 sticky，异物占首选口只避让不报错。
 func (k *Kernel) ensureMihomoPortsFree(ctx context.Context, logf func(string, ...any)) error {
+	ports, err := k.chooseMihomoPorts(ctx, logf, nil)
+	if err != nil {
+		return err
+	}
+	k.setCurrentPorts(ports)
+	return nil
+}
+
+// chooseMihomoPorts StartMihomo 前置闸门+选口：清跨目录残留 →
+// 按端口属主定位候选口占口者 → 自家孤儿杀掉等释放，异物占口
+// 绝不杀、自动顺延备选口并明说。刚启动 (<15秒) 的自家进程占着
+// 首选口时等满闸门再清，不与本轮刚启动的进程竞态。
+// exclude 是 bind 竞态重试时要跳过的口。无残留无避让不刷日志。
+func (k *Kernel) chooseMihomoPorts(ctx context.Context, logf func(string, ...any), exclude map[int]bool) (mihomoPorts, error) {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
@@ -197,64 +225,117 @@ func (k *Kernel) ensureMihomoPortsFree(ctx context.Context, logf func(string, ..
 		logf("🧹 %s", line)
 	}
 
+	sticky := k.currentPorts()
+	allCandidates := append(append([]int{}, proxyPortCandidates...), controlPortCandidates...)
 	deadline := time.Now().Add(25 * time.Second)
 	killed := false
 	waitedYoung := false
 	for {
-		owners, err := queryPortOwners(ctx)
-		if err != nil {
-			// 属主查不到时退回拨号确认：两口都拨不通才算释放，
-			// 有口在听又不知是谁，不敢靠它验活，明说失败。
-			if !portDialable(mihomoProxyPort) && !portDialable(mihomoControlPort) {
-				if killed {
-					logf("✅ 残留清完，7890/9090 端口已释放确认")
+		owners, qerr := queryPortOwnersFor(ctx, allCandidates)
+		occupied := map[int]bool{}
+		foreign := map[int]*portOwner{}
+		if qerr != nil {
+			// 属主查不到：退回绑口探测选口。首选口有人听又不知是谁，
+			// 不靠它验活，避让到能绑上的备选口并明说查不到属主。
+			for _, p := range allCandidates {
+				if !portBindable(p) {
+					occupied[p] = true
 				}
-				return nil
 			}
-			return fmt.Errorf("7890/9090 有程序在听但查不到是谁占的（%v），为防假连接先停下：关掉占端口的程序后重试", err)
-		}
-		if len(owners) == 0 {
-			if killed {
-				logf("✅ 残留清完，7890/9090 端口已释放确认")
+			ports := mihomoPorts{
+				Proxy:   pickPort(proxyPortCandidates, sticky.Proxy, occupied, exclude),
+				Control: pickPort(controlPortCandidates, sticky.Control, occupied, exclude),
 			}
-			return nil
+			if ports.Proxy == 0 || ports.Control == 0 {
+				return mihomoPorts{}, fmt.Errorf("本地端口全被占且查不到是谁占的（%v），为防假连接先停下：关掉占端口的程序后重试", qerr)
+			}
+			if ports.Proxy != mihomoProxyPort {
+				line := fmt.Sprintf("⚠️ %d 端口有程序在听但查不到是谁占的，没动它；代理口已自动改用 %d 端口", mihomoProxyPort, ports.Proxy)
+				if k.shouldReportAvoid(line) {
+					logf("%s", line)
+				}
+			}
+			if ports.Control != mihomoControlPort {
+				line := fmt.Sprintf("⚠️ %d 端口有程序在听但查不到是谁占的，没动它；控制口已自动改用 %d 端口", mihomoControlPort, ports.Control)
+				if k.shouldReportAvoid(line) {
+					logf("%s", line)
+				}
+			}
+			return ports, nil
 		}
+
 		managed := map[int]bool{}
 		for _, pid := range k.managedPIDs() {
 			managed[pid] = true
 		}
-		young := false
-		for _, o := range owners {
+		killedThisRound := false
+		youngBlocking := false
+		for i := range owners {
+			o := owners[i]
+			occupied[o.Port] = true
 			switch classifyPortOwner(o, k.dir, managed) {
 			case ownerManaged:
-				return errPortManaged
+				// 在管进程占的口跳过选备选，不动它
 			case ownerForeign:
-				logf("⚠️ %d 端口被 %s 占着，不是本程序的残留，没动它", o.Port, describeOwner(o))
-				return fmt.Errorf("%d 端口被 %s 占着，不是本程序残留不敢乱杀：关掉它或换个时间再连", o.Port, describeOwner(o))
+				oo := o
+				foreign[o.Port] = &oo
 			case ownerYoung:
-				young = true
-				if !waitedYoung {
-					waitedYoung = true
-					logf("发现刚启动不久的残留内核 %s 占着 %d 端口，等满 %d 秒防误杀再清…",
-						describeOwner(o), o.Port, residualAgeGateSec)
+				// 只等占着首选/sticky 口的年轻自家进程，其余口直接避让
+				if o.Port == sticky.Proxy || o.Port == sticky.Control ||
+					o.Port == mihomoProxyPort || o.Port == mihomoControlPort {
+					youngBlocking = true
+					if !waitedYoung {
+						waitedYoung = true
+						logf("发现刚启动不久的残留内核 %s 占着 %d 端口，等满 %d 秒防误杀再清…",
+							describeOwner(o), o.Port, residualAgeGateSec)
+					}
 				}
 			case ownerOrphan:
 				if kerr := killOrphanProcess(ctx, o); kerr != nil {
-					return fmt.Errorf("清残留内核 %s 失败：%v", describeOwner(o), kerr)
+					return mihomoPorts{}, fmt.Errorf("清残留内核 %s 失败：%v", describeOwner(o), kerr)
 				}
-				killed = true
+				killed, killedThisRound = true, true
 				logf("🧹 清掉上次没退干净的残留内核 %s（占着 %d 端口）", describeOwner(o), o.Port)
 			}
 		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("7890/9090 端口等了 25 秒还没释放（占口：%s），先停下不报假通，稍后重试",
-				describeOwner(owners[0]))
+		if killedThisRound || youngBlocking {
+			if time.Now().After(deadline) {
+				return mihomoPorts{}, fmt.Errorf("残留内核占的端口等了 25 秒还没释放，先停下不报假通，稍后重试")
+			}
+			select {
+			case <-ctx.Done():
+				return mihomoPorts{}, ctx.Err()
+			case <-time.After(time.Second):
+			}
+			continue
 		}
-		_ = young
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(time.Second):
+
+		// 属主查询没覆盖到的占用（UDP/权限/刚被抢）用绑口探测兜底
+		for _, p := range allCandidates {
+			if !occupied[p] && !portBindable(p) {
+				occupied[p] = true
+			}
 		}
+		ports := mihomoPorts{
+			Proxy:   pickPort(proxyPortCandidates, sticky.Proxy, occupied, exclude),
+			Control: pickPort(controlPortCandidates, sticky.Control, occupied, exclude),
+		}
+		if ports.Proxy == 0 || ports.Control == 0 {
+			return mihomoPorts{}, fmt.Errorf("本地备选端口全被占（7890/17890 段与 9090/19090 段都没空位），先停下不报假通：关掉占端口的程序后重试")
+		}
+		if ports.Proxy != mihomoProxyPort {
+			if line := avoidPortLogLine("代理口", mihomoProxyPort, foreign[mihomoProxyPort], ports.Proxy); k.shouldReportAvoid(line) {
+				logf("%s", line)
+			}
+		}
+		if ports.Control != mihomoControlPort {
+			if line := avoidPortLogLine("控制口", mihomoControlPort, foreign[mihomoControlPort], ports.Control); k.shouldReportAvoid(line) {
+				logf("%s", line)
+			}
+		}
+		if killed && ports.Proxy == mihomoProxyPort && ports.Control == mihomoControlPort {
+			logf("✅ 残留清完，7890/9090 端口已释放确认")
+		}
+		return ports, nil
 	}
 }

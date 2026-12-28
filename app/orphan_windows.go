@@ -19,14 +19,19 @@ func runPowerShell(ctx context.Context, script string, timeout time.Duration) (s
 	return string(out), err
 }
 
-// queryPortOwners 查 7890/9090 监听属主 (Get-NetTCPConnection +
-// Get-CimInstance，Win10 自带)。
+// queryPortOwners 查首选口监听属主 (旧入口)。
 func queryPortOwners(ctx context.Context) ([]portOwner, error) {
-	out, err := runPowerShell(ctx, portOwnerScript([]int{mihomoProxyPort, mihomoControlPort}), 20*time.Second)
+	return queryPortOwnersFor(ctx, []int{mihomoProxyPort, mihomoControlPort})
+}
+
+// queryPortOwnersFor 查指定端口监听属主 (Get-NetTCPConnection +
+// Get-CimInstance，Win10 自带)，不按 PID 合并，每口一条。
+func queryPortOwnersFor(ctx context.Context, ports []int) ([]portOwner, error) {
+	out, err := runPowerShell(ctx, portOwnerScript(ports), 20*time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("查端口属主失败：%v %s", err, strings.TrimSpace(out))
 	}
-	return parsePortOwners(out), nil
+	return parsePortOwnersByPort(out), nil
 }
 
 // killOrphanProcess 杀已判定为自家孤儿的进程，脚本内复核进程名。

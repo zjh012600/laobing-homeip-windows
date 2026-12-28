@@ -10,6 +10,10 @@ func queryPortOwners(ctx context.Context) ([]portOwner, error) {
 	return nil, nil
 }
 
+func queryPortOwnersFor(ctx context.Context, ports []int) ([]portOwner, error) {
+	return nil, nil
+}
+
 func killOrphanProcess(ctx context.Context, o portOwner) error {
 	return nil
 }

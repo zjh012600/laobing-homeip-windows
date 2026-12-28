@@ -38,6 +38,9 @@ type Kernel struct {
 	extraPIDs       map[int]bool             // 短命子进程 (usque register) PID，清残留同样排除 (v0.6.6)
 	cleanupMu       sync.Mutex               // 清残留脚本串行化：并行枚举快照互踩会误判 (v0.6.11)
 	gateMu          sync.Mutex               // 端口闸门串行化：启动清理与连接闸门不竞态 (v0.6.11)
+	proxyPort       int                      // mihomo 实际 mixed 口 (避让后非 7890，0=未选)
+	controlPort     int                      // mihomo 实际控制口 (避让后非 9090，0=未选)
+	avoidReported   map[string]bool          // 本次运行已报过的避让日志行，启动/连接同文只报一次
 }
 
 // freePort 找一个空闲本地端口 (绑 0 让系统分配)，残留进程占了旧口也不撞
@@ -478,88 +481,107 @@ func (k *Kernel) startWarpSocks(ctx context.Context, logf func(string, ...any)) 
 }
 
 // StartMihomo 起 mihomo 前先过端口闸门 (v0.6.11)：清跨目录残留、
-// 确认 7890/9090 释放、异物占口明说不启动；启动后扫 bind error
-// 并核 7890 属主是自家新进程，才算内核起来——旧版只 waitPort，
-// 孤儿占口时秒过、靠孤儿验活报已连上，假连接。
+// 确认端口释放、属主 PID 闸门防假连接。v0.6.13 端口避让：
+// 首选口被 Clash 等异物占时自动改用备选口（见 ports.go），选口后
+// bind 竞态失败换下一个备选重试一次并明说，不靠别人的端口验活。
 func (k *Kernel) StartMihomo(ctx context.Context, yaml string, logf func(string, ...any)) error {
-	cfg := filepath.Join(k.dir, "config.yaml")
-	if err := os.WriteFile(cfg, []byte(yaml), 0o600); err != nil {
-		return err
-	}
 	if _, err := os.Stat(k.path("mihomo")); err != nil {
 		return fmt.Errorf("mihomo 内核未就位")
 	}
 	k.stopProcess("mihomo") // 上一候选的在管 mihomo 先停，闸门只面对残留/异物
-	if err := k.ensureMihomoPortsFree(ctx, logf); err != nil {
-		return err
-	}
-	if err := k.start("mihomo", "-d", k.dir, "-f", cfg); err != nil {
-		return err
-	}
-	k.mu.Lock()
-	ourPID := 0
-	if c := k.procs["mihomo"]; c != nil && c.Process != nil {
-		ourPID = c.Process.Pid
-	}
-	k.mu.Unlock()
+	exclude := map[int]bool{}
+	for attempt := 0; attempt < 2; attempt++ {
+		ports, err := k.chooseMihomoPorts(ctx, logf, exclude)
+		if err != nil {
+			return err
+		}
+		cfg := filepath.Join(k.dir, "config.yaml")
+		if err := os.WriteFile(cfg, []byte(rewriteMihomoPorts(yaml, ports)), 0o600); err != nil {
+			return err
+		}
+		if err := k.start("mihomo", "-d", k.dir, "-f", cfg); err != nil {
+			return err
+		}
+		k.mu.Lock()
+		ourPID := 0
+		if c := k.procs["mihomo"]; c != nil && c.Process != nil {
+			ourPID = c.Process.Pid
+		}
+		k.mu.Unlock()
 
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		if ctx.Err() != nil {
-			k.stopProcess("mihomo")
-			return ctx.Err()
-		}
-		if mihomoBindError(k.logSegment("mihomo")) {
-			k.stopProcess("mihomo")
-			return fmt.Errorf("mihomo 端口被占没起来（7890/9090 bind 失败，多半旧版残留还没退干净），已停下不靠别人的端口验活：%s",
-				k.logTail("mihomo"))
-		}
-		if k.exited("mihomo") {
-			return fmt.Errorf("mihomo 没起来（虚拟网卡模式需右键以管理员运行）：%s", k.logTail("mihomo"))
-		}
-		if portDialable(mihomoProxyPort) {
-			owners, qerr := queryPortOwners(ctx)
-			if qerr == nil && len(owners) > 0 {
-				ours := false
-				for _, o := range owners {
-					if o.PID == ourPID {
-						ours = true
-					}
-				}
-				if !ours {
-					k.stopProcess("mihomo")
-					return fmt.Errorf("7890 端口在听的不是刚启动的内核（是 %s），已停下不报假通",
-						describeOwner(owners[0]))
-				}
-				// 属主确认是自家新进程，再扫一遍 bind (9090 可能晚一步报)
-				time.Sleep(400 * time.Millisecond)
-				if mihomoBindError(k.logSegment("mihomo")) {
-					k.stopProcess("mihomo")
-					return fmt.Errorf("mihomo 端口被占没起来（7890/9090 bind 失败），已停下不靠别人的端口验活：%s",
-						k.logTail("mihomo"))
-				}
-				return nil
-			}
-			// 属主查不到：等日志落定扫 bind，无 bind 才放行
-			time.Sleep(600 * time.Millisecond)
-			if mihomoBindError(k.logSegment("mihomo")) {
+		bindFailed := false
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) && !bindFailed {
+			if ctx.Err() != nil {
 				k.stopProcess("mihomo")
-				return fmt.Errorf("mihomo 端口被占没起来（7890/9090 bind 失败），已停下不靠别人的端口验活：%s",
-					k.logTail("mihomo"))
+				return ctx.Err()
 			}
-			if !k.exited("mihomo") {
-				return nil
+			if mihomoBindErrorFor(k.logSegment("mihomo"), ports) {
+				bindFailed = true
+				break
+			}
+			if k.exited("mihomo") {
+				return fmt.Errorf("mihomo 没起来（虚拟网卡模式需右键以管理员运行）：%s", k.logTail("mihomo"))
+			}
+			if portDialable(ports.Proxy) {
+				owners, qerr := queryPortOwnersFor(ctx, []int{ports.Proxy})
+				if qerr == nil && len(owners) > 0 {
+					ours := false
+					for _, o := range owners {
+						if o.PID == ourPID {
+							ours = true
+						}
+					}
+					if !ours {
+						k.stopProcess("mihomo")
+						return fmt.Errorf("%d 端口在听的不是刚启动的内核（是 %s），已停下不报假通",
+							ports.Proxy, describeOwner(owners[0]))
+					}
+					// 属主确认是自家新进程，再扫一遍 bind (控制口可能晚一步报)
+					time.Sleep(400 * time.Millisecond)
+					if mihomoBindErrorFor(k.logSegment("mihomo"), ports) {
+						bindFailed = true
+						break
+					}
+					k.setCurrentPorts(ports)
+					return nil
+				}
+				// 属主查不到：等日志落定扫 bind，无 bind 才放行
+				time.Sleep(600 * time.Millisecond)
+				if mihomoBindErrorFor(k.logSegment("mihomo"), ports) {
+					bindFailed = true
+					break
+				}
+				if !k.exited("mihomo") {
+					k.setCurrentPorts(ports)
+					return nil
+				}
+			}
+			select {
+			case <-ctx.Done():
+				k.stopProcess("mihomo")
+				return ctx.Err()
+			case <-time.After(300 * time.Millisecond):
 			}
 		}
-		select {
-		case <-ctx.Done():
-			k.stopProcess("mihomo")
-			return ctx.Err()
-		case <-time.After(300 * time.Millisecond):
+		k.stopProcess("mihomo")
+		if bindFailed {
+			if attempt == 0 {
+				// 选口与启动之间被别的程序抢了口：排除本轮两口换备选重试
+				exclude[ports.Proxy] = true
+				exclude[ports.Control] = true
+				if logf != nil {
+					logf("⚠️ 刚选的 %d/%d 端口启动时被别的程序抢了（bind 失败），换备选端口重试一次，不靠别人的端口验活",
+						ports.Proxy, ports.Control)
+				}
+				continue
+			}
+			return fmt.Errorf("mihomo 端口被占没起来（%d/%d bind 失败，换备选重试仍被抢），已停下不靠别人的端口验活：%s",
+				ports.Proxy, ports.Control, k.logTail("mihomo"))
 		}
+		return fmt.Errorf("mihomo 没起来（虚拟网卡模式需右键以管理员运行）：%s", k.logTail("mihomo"))
 	}
-	k.stopProcess("mihomo")
-	return fmt.Errorf("mihomo 没起来（虚拟网卡模式需右键以管理员运行）：%s", k.logTail("mihomo"))
+	return fmt.Errorf("mihomo 没起来：%s", k.logTail("mihomo"))
 }
 
 // buildOpenVPNConfig 生成免费节点配置。
@@ -1310,7 +1332,7 @@ func parseTrace(b []byte) (map[string]string, error) {
 // 经本地代理验活+出口回读：连上才算已连接。带 ctx：切页/取消时
 // 立刻停，不让旧任务在验活里拖住新任务 (v0.3.9 任务隔离)。
 func probeViaProxy(ctx context.Context) (map[string]string, error) {
-	proxyURL, _ := url.Parse("http://127.0.0.1:7890")
+	proxyURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", kernel.currentPorts().Proxy))
 	var lastErr error
 	for i := 0; i < 3; i++ { // 内核刚起/路由刚切时首探易被本机中止，重试再判死
 		if ctx.Err() != nil {

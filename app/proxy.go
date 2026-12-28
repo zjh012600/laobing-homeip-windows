@@ -37,6 +37,22 @@ func (s proxySettings) isOurs() bool {
 	return s.Enable && strings.TrimSpace(s.Server) == ourProxyServer
 }
 
+// isOurResidual 当前代理是不是本程序残留 (端口避让版)：指着首选
+// 7890 或任一避让备选口，且有本程序保存的原值备份——开代理时
+// 必先落盘备份，残留必有备份。避让口无备份按用户自己的代理
+// 处理不动它（用户原代理恰好指本地备选口时不误清）；7890 无
+// 备份是旧版遗留口径，仍认残留直接关。
+func (s proxySettings) isOurResidual(hasBackup bool) bool {
+	if !s.Enable {
+		return false
+	}
+	port, ok := parseLocalProxyPort(s.Server)
+	if !ok || !isOurProxyPort(port) {
+		return false
+	}
+	return hasBackup || port == mihomoProxyPort
+}
+
 // proxyStore 抽象注册表读写，测试用假实现覆盖保存/恢复/自愈逻辑。
 type proxyStore interface {
 	read() (proxySettings, error)
@@ -194,13 +210,20 @@ func enableSystemProxyWith(store proxyStore, backupPath string) error {
 // enableSystemProxyWithLog 同上，另把写前原值/保存/回读核对写进
 // 连接步骤日志 (v0.6.10，用户指出日志看不出浏览器代理写没写)。
 func enableSystemProxyWithLog(store proxyStore, backupPath string, logf proxyLogger) error {
+	return enableSystemProxyWithPortLog(store, backupPath, mihomoProxyPort, logf)
+}
+
+// enableSystemProxyWithPortLog 同上，写入实际端口 (避让后非 7890)。
+func enableSystemProxyWithPortLog(store proxyStore, backupPath string, port int, logf proxyLogger) error {
+	ourServer := fmt.Sprintf("127.0.0.1:%d", port)
 	cur, err := store.read()
 	if err != nil {
 		logf.emit("⚠️【浏览器代理】读不到现在的代理设置，没敢乱写：%v", err)
 		return err
 	}
 	logf.emit("【浏览器代理】开之前：%s", describeProxy(cur))
-	if cur.isOurs() {
+	_, hasBackup := loadProxyBackup(backupPath)
+	if cur.isOurResidual(hasBackup) {
 		if orig, ok := loadProxyBackup(backupPath); ok {
 			logf.emit("【浏览器代理】你原来的代理设置（%s）之前已保存，断开时恢复，不覆盖", describeProxy(orig))
 		} else {
@@ -217,7 +240,7 @@ func enableSystemProxyWithLog(store proxyStore, backupPath string, logf proxyLog
 		logf.emit("【浏览器代理】已保存你原来的代理设置（%s），断开时恢复", describeProxy(cur))
 	}
 	want := proxySettings{
-		Enable: true, Server: ourProxyServer, HasServer: true,
+		Enable: true, Server: ourServer, HasServer: true,
 		Override: "<local>", HasOverride: true,
 	}
 	if err := store.write(want); err != nil {
@@ -227,7 +250,7 @@ func enableSystemProxyWithLog(store proxyStore, backupPath string, logf proxyLog
 	got, ok := readbackProxy(store, want)
 	if !ok {
 		logf.emit("⚠️【浏览器代理】写入后回读对不上：现在是 %s，不是开着 %s，浏览器可能没走当前节点。点问题反馈发日志，或到 Windows 设置→网络和Internet→代理手动检查",
-			describeProxy(got), ourProxyServer)
+			describeProxy(got), ourServer)
 		return fmt.Errorf("系统代理写入后回读对不上：%s", describeProxy(got))
 	}
 	logf.emit("✅【浏览器代理】已写入并回读确认：%s，浏览器走当前节点", describeProxy(got))
@@ -268,7 +291,7 @@ func disableSystemProxyWithLog(store proxyStore, backupPath string, logf proxyLo
 	if err != nil {
 		return err
 	}
-	if cur.isOurs() {
+	if cur.isOurResidual(false) {
 		want := cur
 		want.Enable = false
 		logf.emit("【浏览器代理】断开恢复：没有保存的原设置，把指着本程序的代理关掉走直连…")
@@ -305,9 +328,11 @@ func healResidualProxyWith(store proxyStore, backupPath string, connected bool) 
 	if err != nil {
 		return false, ""
 	}
-	if !cur.isOurs() {
-		// 代理不是自家残留；若还留着旧备份说明上次已恢复完，清掉防误恢复
-		if _, ok := loadProxyBackup(backupPath); ok {
+	_, hasBackup := loadProxyBackup(backupPath)
+	if !cur.isOurResidual(hasBackup) {
+		// 代理不是自家残留（避让口无备份=用户自己的，不动）；
+		// 若还留着旧备份说明上次已恢复完，清掉防误恢复
+		if hasBackup {
 			os.Remove(backupPath)
 		}
 		return false, ""
@@ -356,7 +381,7 @@ func setSystemProxy(enable bool, logfs ...proxyLogger) string {
 		logf = job.currentLogf()
 	}
 	if enable {
-		if err := enableSystemProxyWithLog(regProxyStore{}, proxyBackupPath(), logf); err != nil {
+		if err := enableSystemProxyWithPortLog(regProxyStore{}, proxyBackupPath(), kernel.currentPorts().Proxy, logf); err != nil {
 			return "⚠️ 系统代理写入未确认：" + err.Error()
 		}
 		return "系统代理已开（浏览器走当前节点）"

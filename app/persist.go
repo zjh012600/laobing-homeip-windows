@@ -303,7 +303,18 @@ func replaceGroupInPlace(id, name string, res importResult) bool {
 		return false
 	}
 	g := st.Servers[idx]
-	g.Kind, g.Domain, g.SubURL, g.Proxies = res.Kind, res.Domain, res.Stored, res.Proxies
+	// 克隆改优选节点不在订阅里，更新订阅时保留并入新列表 (v0.6.13 内测)
+	merged := append([]Proxy(nil), res.Proxies...)
+	taken := map[string]bool{}
+	for _, px := range merged {
+		taken[px.Name] = true
+	}
+	for _, px := range g.Proxies {
+		if px.Cloned && !taken[px.Name] {
+			merged = append(merged, px)
+		}
+	}
+	g.Kind, g.Domain, g.SubURL, g.Proxies = res.Kind, res.Domain, res.Stored, merged
 	if n := strings.TrimSpace(name); n != "" {
 		g.Name = uniqueGroupNameLocked(n, idx)
 		g.Renamed = true
@@ -347,16 +358,26 @@ func (g SavedServer) updatable() bool {
 // refreshGroupInPlace 更新订阅后原地替换节点 (v0.5.4)：
 // 组名/ID/筛选/Active/折叠状态全保留 (不像编辑改链接那样跳筛选)，
 // 只换节点清单；选中节点消失且没连着才清选中，连着的不动 (内核还在跑旧节点)。
-func refreshGroupInPlace(id string, res importResult) (oldCount int, ok bool) {
+func refreshGroupInPlace(id string, res importResult) (oldCount, newCount int, ok bool) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	idx := groupIndexLocked(id)
 	if idx < 0 {
-		return 0, false
+		return 0, 0, false
 	}
 	g := st.Servers[idx]
 	oldCount = len(g.Proxies)
-	g.Kind, g.Domain, g.SubURL, g.Proxies = res.Kind, res.Domain, res.Stored, res.Proxies
+	merged := append([]Proxy(nil), res.Proxies...)
+	taken := map[string]bool{}
+	for _, px := range merged {
+		taken[px.Name] = true
+	}
+	for _, px := range g.Proxies {
+		if px.Cloned && !taken[px.Name] {
+			merged = append(merged, px)
+		}
+	}
+	g.Kind, g.Domain, g.SubURL, g.Proxies = res.Kind, res.Domain, res.Stored, merged
 	st.Servers[idx] = g
 	if st.Active == idx {
 		st.Proxies, st.SubURL = g.Proxies, g.SubURL
@@ -372,5 +393,7 @@ func refreshGroupInPlace(id string, res importResult) (oldCount int, ok bool) {
 			st.Selected, st.SelectedGroup = "", ""
 		}
 	}
-	return oldCount, true
+	// newCount 报合并后总数（含保留的克隆节点），toast 才不会
+	// 显示「7 → 6」误导用户以为克隆行被更新冲掉了。
+	return oldCount, len(merged), true
 }

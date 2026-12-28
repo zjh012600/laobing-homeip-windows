@@ -38,6 +38,7 @@ type Proxy struct {
 	PluginPath  string
 	PluginTLS   bool
 	HttpUpgrade bool // VLESS HTTPUpgrade: mihomo network:ws + v2ray-http-upgrade
+	Cloned      bool // 克隆改优选生成的节点，更新订阅时保留 (v0.6.13 内测)
 }
 
 // str 取 VMess JSON 字符串字段, 缺失返回空 (避免 fmt.Sprint(nil)="<nil>")
