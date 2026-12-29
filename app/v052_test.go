@@ -36,7 +36,7 @@ func TestV052UI(t *testing.T) {
 	for _, want := range []string{
 		"Stream:true", "getReader()", "通一个显示一个",
 		"真连接验证", "含出口绕到谷歌，不是日常延时", "latmain",
-		"按延时排序", "测完自动排序", "sortByLatency", "latRank", "不通的沉底",
+		"按延时排序", "测完自动按延时排序", "sortByLatency", "latRank", "不通的沉底",
 		"saveListOpen('autosort'",
 		"配对/导入/更新", "去「服务器 / 导入」页点节点连接",
 	} {

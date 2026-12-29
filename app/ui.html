@@ -9,6 +9,10 @@ body{margin:0;font-family:"Microsoft YaHei",sans-serif;background:linear-gradien
 .big{width:150px;height:150px;border-radius:50%;border:8px solid #1a73e8;background:#fff;font-size:22px;cursor:pointer}
 .big.off{border-color:#c62828;color:#c62828}.big:disabled{opacity:.55;cursor:wait}
 .sw{display:flex;justify-content:space-between;align-items:center;padding:12px 0;border-bottom:1px solid #eee}
+.sw.row>span{flex:1;min-width:0;overflow-wrap:anywhere}
+.rowacts{display:flex;gap:8px;flex:none;width:204px;justify-content:flex-end;margin-left:10px}
+.rowacts button{flex:none;box-sizing:border-box;padding:8px 0;text-align:center}
+.rowacts .clonebtn{width:124px}.rowacts .danger{width:72px}
 button.act{background:#1a73e8;color:#fff;border:0;padding:10px 22px;border-radius:10px;font-size:16px;cursor:pointer}
 button.ghost{background:#e3f2fd;color:#0d47a1;border:0;padding:8px 16px;border-radius:10px;cursor:pointer}
 input[type=password]{width:70%;padding:10px;border:1px solid #ccc;border-radius:8px}
@@ -122,8 +126,9 @@ button.copybtn{background:#fff;color:#0d47a1;border:1px solid #90caf9;padding:5p
 <div id="srvlist" style="margin-bottom:8px"></div><p class="hint" style="margin:0 0 8px">点标签只看那一组，点「所有」全看；组名不好认点 ✏️ 改名。一键连最快（直出）只在当前筛选范围里选最快。</p>
 <p style="margin:10px 0 0"><button class="act" id="speedbtn" onclick="speedAll()">⚡ 一键测速（真连接）</button>
 <button class="ghost" id="sortbtn" onclick="sortByLatency(true)">↕ 按延时排序</button>
+<button class="ghost" id="sortnamebtn" onclick="sortByName(true)">🔤 按名称排序</button>
 <button class="ghost" id="refreshallbtn" onclick="refreshAllSubs()">🔄 更新全部订阅</button> <span class="hint" id="substat"></span>
-<label class="hint"><input type="checkbox" id="autosort" checked onchange="saveAutoSort()"> 测完自动排序</label>
+<label class="hint"><input type="checkbox" id="autosort" checked onchange="saveAutoSort()"> 测完自动按延时排序（选了名称排序则保持名称序）</label>
 <span class="hint" id="speedstat">测当前筛选的全部节点，通一个显示一个；主显「延迟(到服务器)」才是日常快慢，真连接验证含出口绕到谷歌、数字大不代表慢，不通会明说</span></p>
 <input class="search" id="nodesearch" placeholder="🔎 搜节点名/国家/协议，几百个节点不用翻页找" oninput="renderRows()">
 <div id="rows"></div>
@@ -204,7 +209,7 @@ let ok=false;try{ok=document.execCommand('copy')}catch(_){}ta.remove();return ok
 function logText(id){let e=document.getElementById(id);return e?e.textContent:''}
 async function copyLog(id){toast(await copyText(logText(id))?'✅ 已复制，去反馈页粘贴就行':'复制没成，点开日志手动全选复制')}
 function diagText(){return '云上老兵·家宽 Windows '+(conn.version||'')+'\n模式：'+modeName(conn.mode||mode)+
-'\n状态：'+(conn.connected?'已连接':'未连接')+(conn.exit_ip?' 出口 '+(conn.country||'')+' '+cnName(conn.country)+' '+conn.exit_ip:'')+
+'\n状态：'+(conn.health=='reconnecting'?'已掉线，正在自动重连…':conn.health=='dropped'?'已掉线':conn.connected?'已连接':'未连接')+(conn.exit_ip?' 出口 '+(conn.country||'')+' '+cnName(conn.country)+' '+conn.exit_ip:'')+
 '\n\n【连接步骤】\n'+logText('proglog')+'\n\n【转发器记录】\n'+logText('fwdlog')+
 '\n\n【内核日志】\n'+logText('kernlog')}
 async function copyAllLogs(){toast(await copyText(diagText())?'✅ 版本+全部日志已复制，去反馈页粘贴就行':'复制没成，点开日志手动全选复制')}
@@ -253,14 +258,27 @@ if(v.handshake==-2)return'延迟没测成，点我试连';
 let srv=v.ms>=0?'<b class="latmain">延迟('+v.kind+') '+v.ms+'ms</b>':'到服务器延时未测到';
 if(v.handshake<0)return'<span class="bad">❌ 不通（真连接没通）</span>· '+srv;
 return srv+' <span class="weak">真连接验证 '+v.handshake+'ms（含出口绕到谷歌，不是日常延时）</span>'}
-let sortedByLat=false, speedAbort=null;
+let sortedByLat=false, speedAbort=null, sortMode=''; // ''=订阅原序 lat=延时 name=名称(记住,测速完不静默改序)
 function saveAutoSort(){saveListOpen('autosort',document.getElementById('autosort').checked)}
 // 按延时排序 (v0.5.2)：通的按到服务器延时升序(整圈次序)，不通沉底，没测的中间
 function latRank(v){if(!v||v.handshake==-2)return[1,0,0];
 if(v.handshake<0)return[2,0,0];
 return[0,v.ms>=0?v.ms:v.handshake,v.handshake]}
-function sortByLatency(manual){sortedByLat=true;renderRows();
+function sortByLatency(manual){sortedByLat=true;sortMode='lat';if(manual)saveListOpen('sortname',false);renderRows();
 if(manual)toast('已按到服务器延时排序：快的在前，不通的沉底')}
+// 名称自然序 (v0.6.16)：数字段按数值比，lb2 在 lb10 前；同名靠原下标稳定
+function nameCmp(a,b){let x=String(a),y=String(b),i=0,j=0;
+while(i<x.length&&j<y.length){let cx=x[i],cy=y[j];
+let dx=cx>='0'&&cx<='9',dy=cy>='0'&&cy<='9';
+if(dx&&dy){let sx='',sy='';while(i<x.length&&x[i]>='0'&&x[i]<='9')sx+=x[i++];
+while(j<y.length&&y[j]>='0'&&y[j]<='9')sy+=y[j++];
+sx=sx.replace(/^0+(?=\d)/,'');sy=sy.replace(/^0+(?=\d)/,'');
+if(sx.length!=sy.length)return sx.length-sy.length;
+if(sx!=sy)return sx<sy?-1:1;continue}
+if(cx!=cy)return cx<cy?-1:1;i++;j++}
+return (x.length-i)-(y.length-j)}
+function sortByName(manual){sortMode='name';sortedByLat=false;saveListOpen('sortname',true);renderRows();
+if(manual)toast('已按名称排序（lb1→lb8 自然序），测速完保持名称序，点按延时排序可切换')}
 async function speedAll(){let btn=document.getElementById('speedbtn'),stat=document.getElementById('speedstat');
 if(speedAbort){speedAbort.abort();return}
 let vis=visibleGroups(),total=vis.reduce((a,g)=>a+(g.rows||[]).length,0);
@@ -288,7 +306,8 @@ catch(e){if(e.name!='AbortError')stat.textContent='测速失败：'+e}
 speedAbort=null;btn.textContent='⚡ 一键测速（真连接）';
 if(finished)stat.textContent='测完 '+finished.tested+' 个，通 '+finished.ok_count+' 个'+
 (best?' · 最快到服务器 '+best.ms+'ms（'+best.key.split('|').slice(1).join('|')+'）':' · 一个都没通，换个网络或点节点试连');
-if(document.getElementById('autosort').checked)sortByLatency(false);else renderRows()}
+if(sortMode=='name'){renderRows();if(finished)stat.textContent+=' · 已保持名称排序（点按延时排序可切换）'}
+else if(document.getElementById('autosort').checked)sortByLatency(false);else renderRows()}
 function groupIcon(k){return k=='panel'?'🏠':'📥'}
 function visibleGroups(){return gfilter=='all'?groups:groups.filter(g=>g.id==gfilter)}
 let shownCount={};const PAGE=SHOW10;
@@ -311,14 +330,15 @@ document.getElementById('exitpane').style.display='none';return}
 let keys=[];
 document.getElementById('rows').innerHTML='<p>① 连服务器（点一行连接，或点上面大圆按钮自动选最快）<span class="hint"> 只测看得见的行，不打满网络</span></p>'+vis.map(g=>{
 let rows=(g.rows||[]).map((r,i)=>({r,i})).filter(x=>!q||(x.r.Name+' '+x.r.Type+' '+x.r.Server).toLowerCase().includes(q));
-if(sortedByLat)rows.sort((a,b)=>{let ra=latRank(latCache[g.id+'|'+a.r.Name]),rb=latRank(latCache[g.id+'|'+b.r.Name]);
+if(sortMode=='name')rows.sort((a,b)=>nameCmp(a.r.Name,b.r.Name)||a.i-b.i);
+else if(sortedByLat)rows.sort((a,b)=>{let ra=latRank(latCache[g.id+'|'+a.r.Name]),rb=latRank(latCache[g.id+'|'+b.r.Name]);
 return ra[0]-rb[0]||ra[1]-rb[1]||ra[2]-rb[2]});
 let limit=listOpen['more:grp:'+g.id]?rows.length:SHOW10;
 let shown=rows.slice(0,limit);
 shown.slice(0,SHOW10).forEach(x=>{if(!latCache[g.id+'|'+x.r.Name])keys.push(g.id+'|'+x.r.Name)});
 let gk='grp:'+g.id;let open=(gk in listOpen)?(listOpen[gk]?' open':''):((gfilter!='all'||q||g.count<=PAGE)?' open':'');
 return '<details class="grp"'+open+'><summary onclick="listToggle(\'grp:'+g.id+'\',this)">'+groupIcon(g.kind)+' '+(flagForName(g.name)?flagForName(g.name)+' ':'')+esc(g.name)+' <small>'+g.count+' 个节点'+
-(g.domain&&g.domain!=g.name?' · '+esc(g.domain):'')+(g.kind=='panel'?' · 我的服务器':' · 导入')+(q?' · 搜到 '+rows.length+' 个':' · 默认显示10行')+'</small>'+
++(g.kind=='panel'?' · 我的服务器':' · 导入')+(q?' · 搜到 '+rows.length+' 个':' · 默认显示10行')+'</small>'+
 (g.updatable?'<button class="ghost refbtn" title="更新订阅（按存的链接重拉节点，组名/筛选/折叠保留）" onclick="refreshGroup(event,\''+g.id+'\')">🔄 更新订阅</button>':'')+
 (g.deleted_count?'<button class="ghost refbtn" onclick="toggleDeleted(event,\''+g.id+'\')">↩ 恢复已删除节点（'+g.deleted_count+'）</button>':'')+
 moreBtn('grp:'+g.id,rows.length)+'</summary><div class="grprows">'+
@@ -326,8 +346,8 @@ shown.map(x=>{let cur=conn.connected&&conn.mode=='server'&&conn.selected==x.r.Na
 return '<div class="sw row'+(x.r.DirectWarn?' direct':'')+(cur?' cur':'')+'" onclick="connectNode(\''+g.id+'\','+x.i+')"><span>'+
 (cur?'● 当前已连 ':'👉 点我连接 ')+flagForName(x.r.Name)+' '+esc(stripFlagEmoji(x.r.Name))+
 '<br><small>'+esc(x.r.Type)+' · '+esc(x.r.Server)+':'+x.r.Port+' · <span id="lat-'+g.id+'-'+x.i+'">'+latText(latCache[g.id+'|'+x.r.Name])+'</span></small>'+
-(x.r.DirectWarn?'<br><span class="warn">⚠️ 出口是服务器IP，不是家宽</span>':'')+'</span>'+(x.r.CanClone?'<button class="ghost" onclick="openClonePreferred(event,\''+g.id+'\','+x.i+')">克隆改优选</button>':'')+
-'<button class="danger" onclick="deleteNodeUI(event,\''+g.id+'\','+x.i+')">删除</button></div>'}).join('')+
+(x.r.DirectWarn?'<br><span class="warn">⚠️ 出口是服务器IP，不是家宽</span>':'')+'</span><span class="rowacts">'+(x.r.CanClone?'<button class="ghost clonebtn" onclick="openClonePreferred(event,\''+g.id+'\','+x.i+')">克隆改优选</button>':'')+
+'<button class="danger" onclick="deleteNodeUI(event,\''+g.id+'\','+x.i+')">删除</button></span></div>'}).join('')+
 '</div></details>'+deletedPanel(g)}).join('');
 if(keys.length)j('/api/latency',{method:'POST',body:JSON.stringify({GroupFilter:gfilter,Keys:keys})}).then(l=>{
 Object.assign(latCache,l.latency||{});
@@ -423,7 +443,7 @@ document.getElementById('stickyhint').textContent=
 function refreshStatusText(){let el=document.getElementById('status');if(!el)return;
 let node=conn.mode=='server'&&conn.selected?flagForName(conn.selected)+' '+esc(stripFlagEmoji(conn.selected)):
 conn.mode=='free'&&conn.country?(conn.country||'')+' '+cnName(conn.country)+'家宽节点':'';
-el.innerHTML=conn.connected?
+el.innerHTML=conn.health=='reconnecting'?'⚠️ 已掉线，正在自动重连…'+(node?' · '+node:''):conn.health=='dropped'?'❌ 已掉线，自动重连没成 · 点大圆按钮手动重连':conn.connected?
 '● 已连接 · '+modeName(conn.mode)+(node?' · '+node:'')+(conn.mode!=mode?'（在'+modeName(conn.mode)+'页）':''):
 busy&&jobMode?'⏳ 正在连'+modeName(jobMode)+' …':'还没连上 · 点左边大圆按钮开始'}
 async function refresh(){let s=await j('/api/status');conn=s;
@@ -434,7 +454,7 @@ if(changed&&freeNodes.length)renderFree()}
 if(!freeLoaded){freeLoaded=true;nodes(false)}
 if(s.job_running){jobMode=s.job_mode;jobGen=s.job_gen}
 refreshStatusText();
-document.getElementById('exit').innerHTML=s.connected&&s.exit_ip?
+document.getElementById('exit').innerHTML=s.health=='reconnecting'?'<small>⚠️ 出口探活失败，正在自动重连，恢复后这里更新</small>':s.health=='dropped'?'<small>❌ 已掉线，系统代理已恢复原值，现在是直连</small>':s.connected&&s.exit_ip?
 '出口 '+flag(s.country)+' '+cnName(s.country)+' '+s.exit_ip+(s.tun_detail?'<br><small>'+(s.tun_effective?'✅ ':'')+s.tun_detail+'</small>':''):'';
 renderBig();
 if(!busy)j('/api/progress').then(p=>{if(p.running){busy=true;jobMode=p.mode;jobGen=p.gen;renderBig();pollProgress()}
@@ -446,6 +466,7 @@ if(!restored){restored=true;
 if(s.list_open)Object.assign(listOpen,s.list_open);
 let fb=document.getElementById('freebox');if(fb)fb.open=listOpen.free!==false;
 let as=document.getElementById('autosort');if(as&&('autosort' in listOpen))as.checked=!!listOpen.autosort;
+if(listOpen.sortname)sortMode='name'; // 记住上次选的名称排序,重启保持
 isAdmin=!!s.admin;if(s.opts){document.getElementById('tun').checked=!!s.opts.TUN;document.getElementById('sys').checked=!!s.opts.SysProxy;updTunHint();
 document.getElementById('cn').checked=!!s.opts.ChinaDirect;document.getElementById('ks').checked=!!s.opts.KillSwitch}
 renderGroups(s.groups||s.servers,s.filter||'all');
@@ -681,4 +702,8 @@ toast(d.duplicate?('这个入口已经有了「'+d.name+'」，没有重复生�
 :('✅ 已克隆「'+d.name+'」，橙云域名已记住，下次自动填；在列表里测速连接'));
 renderGroups(d.groups,d.filter);refresh();if(d.sync_pending)pollCFDomainSync()}
 else res.textContent='失败：'+d.error}
+// 保活状态周期刷新 (v0.6.16)：掉线/自动重连后端判定后页面 5 秒内跟上，
+// 不靠用户手动刷新；连接任务跑着时 pollProgress 已在刷，不叠加。
+let refreshing=false;
+setInterval(async()=>{if(busy||refreshing||document.hidden)return;refreshing=true;try{await refresh()}catch(e){}refreshing=false},5000);
 </script></body></html>

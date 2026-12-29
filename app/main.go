@@ -32,7 +32,7 @@ var iconICO []byte
 //go:embed icon.png
 var iconPNG []byte
 
-const version = "0.6.15"
+const version = "0.6.16"
 const listen = "127.0.0.1:18089"
 
 type State struct {
@@ -58,6 +58,9 @@ type State struct {
 	ListOpen       map[string]bool  // 列表折叠状态 free/exit/grp:<id> (v0.5.1 记住上次)
 	TunEffective   bool             // 虚拟网卡已回读生效 (v0.5.6，不靠勾选自证)
 	TunDetail      string           // 生效/未生效明说 (v0.5.6)
+	Health         string           // 保活状态 ok/reconnecting/dropped (v0.6.16)
+	HealthDetail   string           // 保活状态一句话 (v0.6.16)
+	LastProbe      time.Time        // 上次保活探活成功 (v0.6.16)
 }
 
 var st = &State{Opts: Options{TUN: false, SysProxy: true, ChinaDirect: true, KillSwitch: true, WarpFront: true}, Tab: "free", GroupFilter: "all"}
@@ -220,6 +223,7 @@ func apiStatus(w http.ResponseWriter, r *http.Request) {
 		"version": version, "connected": st.Connected, "mode": st.Mode,
 		"job_running": jobRun, "job_mode": jobMode, "job_gen": jobGen,
 		"exit_ip": st.ExitIP, "country": st.Country, "opts": st.Opts,
+		"health": st.Health, "health_detail": st.HealthDetail,
 		"admin": isAdmin(), "tun_effective": st.TunEffective, "tun_detail": st.TunDetail,
 		"kernels": kernel.Available(),
 		"proxies": total,
@@ -274,10 +278,12 @@ func apiPrefs(w http.ResponseWriter, r *http.Request) {
 	st.mu.Unlock()
 	disconnected := false
 	if optsChanged {
+		stopKeepalive()
 		kernel.StopAll()
 		st.mu.Lock()
 		st.Connected, st.ExitIP, st.Country, st.Mode = false, "", "", ""
 		st.TunEffective, st.TunDetail = false, ""
+		st.Health, st.HealthDetail = "", ""
 		st.FreeCurrentIP = ""
 		st.mu.Unlock()
 		disconnected = true
@@ -352,6 +358,7 @@ func apiDeleteGroup(w http.ResponseWriter, r *http.Request) {
 	wasConnected := st.Connected && st.Mode == "server" && st.SelectedGroup == req.ID
 	st.mu.Unlock()
 	if wasConnected {
+		stopKeepalive()
 		jobCancel()
 		cancelLatency()
 		kernel.StopAll()
@@ -617,6 +624,7 @@ type connectReq struct {
 	GroupFilter   string
 	HomeOnly      bool // 一键连最快（家宽）(v0.6.12)：只在家宽出口节点里选，直连不参与
 	Opts          Options
+	FromKeepalive bool `json:"-"` // 保活自动重连内部标记，不清掉线状态 (v0.6.16)
 }
 
 // apiConnect 只启动后台任务立刻返回 (v0.3.7)：进度走 /api/progress 轮询，
@@ -628,6 +636,7 @@ func apiConnect(w http.ResponseWriter, r *http.Request) {
 	if req.Mode == "free" {
 		timeout = 300 * time.Second // 免费全流程上限5分钟，两阶段10台能试完
 	}
+	stopKeepalive() // 手动新连接取代旧连接保活 (v0.6.16)
 	// 新连接取代旧连接 (v0.3.9)：旧任务先取消等退干净再启动，
 	// 不再报「正在连接中」把用户堵在旧模式里
 	jobSupersede(req.Mode, timeout, func(ctx context.Context, logf, stagef func(string, ...any)) map[string]any {
@@ -662,6 +671,9 @@ func runConnect(ctx context.Context, logf, stagef func(string, ...any), req conn
 	// 不能出现「页面在免费、状态卡还挂着服务器已连接」的串台
 	st.Connected, st.ExitIP, st.Country = false, "", ""
 	st.TunEffective, st.TunDetail = false, ""
+	if !req.FromKeepalive {
+		st.Health, st.HealthDetail = "", ""
+	}
 	st.FreeCurrentIP = ""
 	st.mu.Unlock()
 	cancelLatency() // 连接优先：先停测速，不让测速占满网络/内核
@@ -1148,6 +1160,7 @@ func runConnect(ctx context.Context, logf, stagef func(string, ...any), req conn
 		st.mu.Unlock()
 		saveState()
 		stagef("✅ 已连上：%s 出口 %s（%s）", cand.Proxy.Name, exit["ip"], tunDetail)
+		startServerKeepalive() // 存续期保活探活，掉线自动重连 (v0.6.16)
 		return map[string]any{"ok": true, "notes": notes, "exit_ip": exit["ip"],
 			"country": exit["loc"], "selected": cand.Proxy.Name, "selected_group": cand.Group.ID}
 	}
@@ -1253,6 +1266,7 @@ func apiElevate(w http.ResponseWriter, r *http.Request) {
 		jsonOut(w, map[string]any{"ok": true, "admin": true, "detail": "已经是管理员运行，虚拟网卡连接后生效"})
 		return
 	}
+	stopKeepalive()
 	jobCancel()
 	cancelLatency()
 	kernel.StopAll()
@@ -1274,6 +1288,7 @@ func apiElevate(w http.ResponseWriter, r *http.Request) {
 func apiDisconnect(w http.ResponseWriter, r *http.Request) {
 	// v0.5.0 断开全清：取消任务→杀全部内核(含残留)→清路由→关系统代理
 	// →状态清零回读。旧版只杀进程，def1 路由残留=断开不管用。
+	stopKeepalive() // 手动断开立即停保活，代次作废在途重连 (v0.6.16)
 	jobCancel()
 	cancelLatency()
 	kernel.StopAll() // 内含残留清理+路由清理+关系统代理
@@ -1282,6 +1297,7 @@ func apiDisconnect(w http.ResponseWriter, r *http.Request) {
 	st.Connected, st.ExitIP, st.Country, st.Mode = false, "", "", ""
 	st.FreeCurrentIP = ""
 	st.TunEffective, st.TunDetail = false, ""
+	st.Health, st.HealthDetail = "", ""
 	st.mu.Unlock()
 	job.logfFor(job.gen)("⏹ 已断开：内核进程/虚拟网卡路由/系统代理全清，状态未连接")
 	jsonOut(w, map[string]any{"ok": true, "connected": false,
@@ -1396,12 +1412,15 @@ func main() {
 					case <-mJP.ClickedCh:
 						go doSwitchExit("JP", "")
 					case <-mOff.ClickedCh:
+						stopKeepalive()
 						jobCancel()
 						kernel.StopAll()
 						st.mu.Lock()
 						st.Connected, st.ExitIP, st.Country = false, "", ""
+						st.Health, st.HealthDetail = "", ""
 						st.mu.Unlock()
 					case <-mQuit.ClickedCh:
+						stopKeepalive()
 						kernel.StopAll() // 杀内核子进程+关系统代理
 						systray.Quit()
 						os.Exit(0) // 主进程彻底退出，不留残留

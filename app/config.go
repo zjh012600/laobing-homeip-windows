@@ -9,6 +9,13 @@ import (
 	"strings"
 )
 
+// quicRejectRule 拦入站 UDP 443 (QUIC/HTTP3)：Google/YouTube/Gemini
+// 的 QUIC 经代理 UDP 转发或直连常被掐 (ERR_QUIC_PROTOCOL_ERROR /
+// 超时)，拒绝后浏览器回退 TCP/HTTP2 经代理走。只匹配入站代理流量，
+// 不影响 Hy2/TUIC 节点自身 UDP 出站 (那是 mihomo 拨号，不走 rules)、
+// 不影响 DNS UDP 53。必须排 rules 第一行，国内直连分流之前。
+const quicRejectRule = "  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT\n"
+
 // 订阅链接解析六协议（与安卓版同口径）+ mihomo 配置生成
 type Proxy struct {
 	Name, Type, Server  string
@@ -572,7 +579,7 @@ func mihomoYAML(proxies []Proxy, o Options) string {
 	for _, n := range names {
 		fmt.Fprintf(&b, "      - %q\n", n)
 	}
-	b.WriteString("rules:\n")
+	b.WriteString("rules:\n" + quicRejectRule)
 	if o.ChinaDirect {
 		// 国内直连：中国IP库分流，库随包内置+7天更新（geoip.dat）；
 		// GEOIP加no-resolve(v0.5.5): 只判裸IP, 域名不主动解析——否则国外域名
@@ -599,7 +606,7 @@ func freeSysProxyYAML(adapter string, chinaDirect bool) string {
 		b.WriteString("  nameserver-policy:\n    'geosite:cn':\n      - 223.5.5.5\n")
 	}
 	fmt.Fprintf(&b, "proxies:\n  - name: 免费家宽出口\n    type: direct\n    udp: true\n    interface-name: %s\n", adapter)
-	b.WriteString("rules:\n")
+	b.WriteString("rules:\n" + quicRejectRule)
 	if chinaDirect {
 		b.WriteString("  - GEOSITE,cn,DIRECT\n  - GEOIP,CN,DIRECT,no-resolve\n")
 	}
