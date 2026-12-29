@@ -196,7 +196,7 @@ func TestDeleteConnectedNodeBlocked(t *testing.T) {
 
 func TestDeleteNodeUIWording(t *testing.T) {
 	for _, want := range []string{
-		`onclick="deleteNodeUI(event,`,
+		`onclick="event.stopPropagation();deleteNodeUI(event,`,
 		"function deleteNodeUI(ev,gid,i){ev.preventDefault();ev.stopPropagation()",
 		"只在本机删除，面板/订阅里还在",
 		"恢复已删除节点",

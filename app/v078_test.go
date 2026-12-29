@@ -18,7 +18,7 @@ func TestRowActsAlignedAndGroupHeaderNoDomain(t *testing.T) {
 		".rowacts .clonebtn{width:124px}.rowacts .danger{width:72px}",
 		".sw.row>span{flex:1;min-width:0;overflow-wrap:anywhere}",
 		`<span class="rowacts">`,
-		"+(g.kind=='panel'?' · 我的服务器':' · 导入')",
+		"' 个节点'+\n(g.kind=='panel'?' · 我的服务器':' · 导入')",
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("ui.html 缺 %q", want)

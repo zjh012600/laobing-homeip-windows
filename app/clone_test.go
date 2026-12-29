@@ -71,7 +71,7 @@ func TestCloneEntryHandlerNotShadowed(t *testing.T) {
 		strings.Contains(uiHTML, "function cloneNode(") {
 		t.Error("克隆入口函数名不得叫 cloneNode（被元素 Node.cloneNode 遮蔽）")
 	}
-	if !strings.Contains(uiHTML, `onclick="openClonePreferred(event,`) ||
+	if !strings.Contains(uiHTML, `onclick="event.stopPropagation();openClonePreferred(event,`) ||
 		!strings.Contains(uiHTML, "function openClonePreferred(") {
 		t.Error("克隆按钮 onclick 与 openClonePreferred 定义须同名对齐")
 	}
@@ -83,8 +83,8 @@ func TestCloneEntryHandlerNotShadowed(t *testing.T) {
 // ---- v0.6.14 记住橙云域名 + 一键生成 lb1–lb8 + 写回面板 ----
 
 func TestV0614Version(t *testing.T) {
-	if version != "0.6.17" {
-		t.Errorf("version=%s want 0.6.17", version)
+	if version != "0.6.18" {
+		t.Errorf("version=%s want 0.6.18", version)
 	}
 	if compareVersions(version, "0.6.14") <= 0 {
 		t.Errorf("version=%s 应大于 0.6.14", version)

@@ -338,7 +338,7 @@ let shown=rows.slice(0,limit);
 shown.slice(0,SHOW10).forEach(x=>{if(!latCache[g.id+'|'+x.r.Name])keys.push(g.id+'|'+x.r.Name)});
 let gk='grp:'+g.id;let open=(gk in listOpen)?(listOpen[gk]?' open':''):((gfilter!='all'||q||g.count<=PAGE)?' open':'');
 return '<details class="grp"'+open+'><summary onclick="listToggle(\'grp:'+g.id+'\',this)">'+groupIcon(g.kind)+' '+(flagForName(g.name)?flagForName(g.name)+' ':'')+esc(g.name)+' <small>'+g.count+' 个节点'+
-+(g.kind=='panel'?' · 我的服务器':' · 导入')+(q?' · 搜到 '+rows.length+' 个':' · 默认显示10行')+'</small>'+
+(g.kind=='panel'?' · 我的服务器':' · 导入')+(q?' · 搜到 '+rows.length+' 个':' · 默认显示10行')+'</small>'+
 (g.updatable?'<button class="ghost refbtn" title="更新订阅（按存的链接重拉节点，组名/筛选/折叠保留）" onclick="refreshGroup(event,\''+g.id+'\')">🔄 更新订阅</button>':'')+
 (g.deleted_count?'<button class="ghost refbtn" onclick="toggleDeleted(event,\''+g.id+'\')">↩ 恢复已删除节点（'+g.deleted_count+'）</button>':'')+
 moreBtn('grp:'+g.id,rows.length)+'</summary><div class="grprows">'+
@@ -346,8 +346,8 @@ shown.map(x=>{let cur=conn.connected&&conn.mode=='server'&&conn.selected==x.r.Na
 return '<div class="sw row'+(x.r.DirectWarn?' direct':'')+(cur?' cur':'')+'" onclick="connectNode(\''+g.id+'\','+x.i+')"><span>'+
 (cur?'● 当前已连 ':'👉 点我连接 ')+flagForName(x.r.Name)+' '+esc(stripFlagEmoji(x.r.Name))+
 '<br><small>'+esc(x.r.Type)+' · '+esc(x.r.Server)+':'+x.r.Port+' · <span id="lat-'+g.id+'-'+x.i+'">'+latText(latCache[g.id+'|'+x.r.Name])+'</span></small>'+
-(x.r.DirectWarn?'<br><span class="warn">⚠️ 出口是服务器IP，不是家宽</span>':'')+'</span><span class="rowacts">'+(x.r.CanClone?'<button class="ghost clonebtn" onclick="openClonePreferred(event,\''+g.id+'\','+x.i+')">克隆改优选</button>':'')+
-'<button class="danger" onclick="deleteNodeUI(event,\''+g.id+'\','+x.i+')">删除</button></span></div>'}).join('')+
+(x.r.DirectWarn?'<br><span class="warn">⚠️ 出口是服务器IP，不是家宽</span>':'')+'</span><span class="rowacts">'+(x.r.CanClone?'<button class="ghost clonebtn" onclick="event.stopPropagation();openClonePreferred(event,\''+g.id+'\','+x.i+')">克隆改优选</button>':'')+
+'<button class="danger" onclick="event.stopPropagation();deleteNodeUI(event,\''+g.id+'\','+x.i+')">删除</button></span></div>'}).join('')+
 '</div></details>'+deletedPanel(g)}).join('');
 if(keys.length)j('/api/latency',{method:'POST',body:JSON.stringify({GroupFilter:gfilter,Keys:keys})}).then(l=>{
 Object.assign(latCache,l.latency||{});
@@ -704,6 +704,6 @@ renderGroups(d.groups,d.filter);refresh();if(d.sync_pending)pollCFDomainSync()}
 else res.textContent='失败：'+d.error}
 // 保活状态周期刷新 (v0.6.16)：掉线/自动重连后端判定后页面 5 秒内跟上，
 // 不靠用户手动刷新；连接任务跑着时 pollProgress 已在刷，不叠加。
-let refreshing=false;
-setInterval(async()=>{if(busy||refreshing||document.hidden)return;refreshing=true;try{await refresh()}catch(e){}refreshing=false},5000);
+let statusPolling=false;
+setInterval(async()=>{if(busy||refreshing||statusPolling||document.hidden)return;statusPolling=true;try{await refresh()}catch(e){}statusPolling=false},5000);
 </script></body></html>

@@ -34,13 +34,35 @@ type SavedServer struct {
 }
 
 func (g SavedServer) displayName() string {
-	if strings.TrimSpace(g.Name) != "" {
-		return g.Name
+	name := strings.TrimSpace(g.Name)
+	// 用户改过的名原样显示；自动名等于来源域名（含端口）时只显
+	// 第一段短名，组头不露完整域名（录屏与隐私，2026-12-29 真机截图）。
+	if name != "" && (g.Renamed || name != strings.TrimSpace(g.Domain)) {
+		return name
 	}
-	if g.Domain != "" {
-		return g.Domain
+	host := strings.TrimSpace(g.Domain)
+	if host == "" {
+		host = name
+	}
+	if host != "" {
+		host, _, _ = strings.Cut(host, ":")
+		if !isIPLiteral(host) {
+			if short, _, ok := strings.Cut(host, "."); ok && short != "" {
+				return short
+			}
+		}
+		return host
 	}
 	return "未命名分组"
+}
+
+func isIPLiteral(host string) bool {
+	for _, c := range host {
+		if (c < '0' || c > '9') && c != '.' {
+			return false
+		}
+	}
+	return strings.Contains(host, ".")
 }
 
 func (g SavedServer) kind() string {
