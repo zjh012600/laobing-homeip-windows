@@ -9,7 +9,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -92,30 +95,152 @@ func versionParts(v string) []int {
 	return parts
 }
 
+// 检查更新走代理 (v0.6.17，2026-12-29 老王反馈)：旧版裸
+// http.Client 只认环境变量代理，不认 Windows 系统代理——代理
+// 明明开着（自家已连接或用户自己的 Clash），它仍直连 GitHub，
+// 国内直连不通就报「检查更新失败」，用户卡在旧版升不上去。
+// 修：依次试 已连接的本地代理口 → 系统代理 → 直连，一条通就用。
+
+// proxyURLFor 把 WinINet 的单个代理地址转成 url：plain host:port
+// 按 http 代理，socks= 段按 socks5；已带 scheme 的原样解析。
+// 地址不合法返回 nil（该路跳过，不拿坏地址去试）。
+func proxyURLFor(kind, addr string) *url.URL {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return nil
+	}
+	if strings.Contains(addr, "://") {
+		u, err := url.Parse(addr)
+		if err != nil || u.Host == "" {
+			return nil
+		}
+		return u
+	}
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil || host == "" {
+		return nil
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 || port > 65535 {
+		return nil
+	}
+	scheme := "http"
+	if kind == "socks" {
+		scheme = "socks5"
+	}
+	return &url.URL{Scheme: scheme, Host: net.JoinHostPort(host, portStr)}
+}
+
+// parseSystemProxy 解析注册表 ProxyServer：可能是单个
+// "127.0.0.1:7890"，也可能是分协议
+// "http=1.2.3.4:8080;https=1.2.3.4:8443;socks=1.2.3.4:1080"。
+// 查更新是 https，优先 https 段，其次 http 段，再 socks 段。
+func parseSystemProxy(server string) *url.URL {
+	s := strings.TrimSpace(server)
+	if s == "" {
+		return nil
+	}
+	if !strings.Contains(s, "=") {
+		return proxyURLFor("http", s)
+	}
+	parts := map[string]string{}
+	for _, seg := range strings.Split(s, ";") {
+		k, v, ok := strings.Cut(seg, "=")
+		if ok {
+			parts[strings.ToLower(strings.TrimSpace(k))] = strings.TrimSpace(v)
+		}
+	}
+	for _, kind := range []string{"https", "http", "socks"} {
+		if u := proxyURLFor(kind, parts[kind]); u != nil {
+			return u
+		}
+	}
+	return nil
+}
+
+// updateProxyCandidates 检查更新的出站候选（nil = 直连/环境变量）：
+// 已连接时先走自家本地代理口（出口已通）；系统代理开着再试它
+// （用户自己的 Clash 等）；最后直连兜底。重复地址只试一次。
+func updateProxyCandidates() []*url.URL {
+	var out []*url.URL
+	seen := map[string]bool{}
+	add := func(u *url.URL) {
+		key := "direct"
+		if u != nil {
+			key = u.String()
+		}
+		if !seen[key] {
+			seen[key] = true
+			out = append(out, u)
+		}
+	}
+	st.mu.Lock()
+	connected := st.Connected
+	st.mu.Unlock()
+	if connected {
+		add(&url.URL{Scheme: "http",
+			Host: fmt.Sprintf("127.0.0.1:%d", kernel.currentPorts().Proxy)})
+	}
+	if runtime.GOOS == "windows" {
+		if s, err := (regProxyStore{}).read(); err == nil && s.Enable {
+			if u := parseSystemProxy(s.Server); u != nil {
+				add(u)
+			}
+		}
+	}
+	add(nil)
+	return out
+}
+
+// fetchLatestRelease 按候选顺序查最新版：某条路网络错误、非 200
+// 或解析不了就换下一条，全失败返回最后的 HTTP 状态/错误。
+func fetchLatestRelease(candidates []*url.URL) (releaseInfo, int, error) {
+	var lastStatus int
+	var lastErr error
+	for _, cand := range candidates {
+		tr := &http.Transport{Proxy: http.ProxyFromEnvironment}
+		if cand != nil {
+			tr.Proxy = http.ProxyURL(cand)
+		}
+		client := &http.Client{Timeout: 8 * time.Second, Transport: tr}
+		req, err := http.NewRequest("GET", updateLatestURL, nil)
+		if err != nil {
+			return releaseInfo{}, 0, err
+		}
+		req.Header.Set("User-Agent", "laobing-homeip-windows/"+version)
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			lastStatus = resp.StatusCode
+			continue
+		}
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+		info, err := parseRelease(body)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		return info, http.StatusOK, nil
+	}
+	return releaseInfo{}, lastStatus, lastErr
+}
+
 func apiUpdate(w http.ResponseWriter, r *http.Request) {
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Get(updateLatestURL)
-	if err != nil {
-		jsonOut(w, map[string]any{"ok": false, "current": version,
-			"error": "检查更新失败（网络不通或 GitHub 打不开），稍后再试"})
-		return
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		jsonOut(w, map[string]any{"ok": false, "current": version,
-			"error": fmt.Sprintf("检查更新失败（GitHub 返回 %d），稍后再试", resp.StatusCode)})
-		return
-	}
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		jsonOut(w, map[string]any{"ok": false, "current": version,
-			"error": "检查更新失败（没读到最新版信息），稍后再试"})
-		return
-	}
-	info, err := parseRelease(body)
-	if err != nil {
-		jsonOut(w, map[string]any{"ok": false, "current": version,
-			"error": "检查更新失败（没读到最新版信息），稍后再试"})
+	info, status, err := fetchLatestRelease(updateProxyCandidates())
+	if err != nil || status != http.StatusOK {
+		msg := "检查更新失败（代理和直连都没打开 GitHub），稍后再试；也可以用浏览器打开下载页手动更新"
+		if status != 0 && err == nil {
+			msg = fmt.Sprintf("检查更新失败（GitHub 返回 %d），稍后再试", status)
+		}
+		jsonOut(w, map[string]any{"ok": false, "current": version, "error": msg})
 		return
 	}
 	jsonOut(w, map[string]any{
