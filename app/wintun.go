@@ -59,6 +59,18 @@ func adapterExists(names []string, want string) bool {
 	return false
 }
 
+// isTapctlDriverMissingError tapctl create 是否死在系统里没有 wintun
+// 驱动 (2026-12-28 AUTOAGI、2026-12-30 刘两例同型)：包内只带
+// wintun.dll + tapctl，不带驱动包 (.inf/.sys)，干净机器 (没装过
+// OpenVPN/WireGuard/Clash TUN) 上 tapctl 走 SetupAPI DiInstallDevice
+// 找不到驱动，报 0xe0000203。修法是改走 wintun.dll 自带的
+// WintunCreateAdapter——dll 内嵌签名驱动、建卡时自动装驱动。
+func isTapctlDriverMissingError(out string) bool {
+	s := strings.ToLower(out)
+	return strings.Contains(s, "0xe0000203") ||
+		strings.Contains(s, "diinstalldevice failed")
+}
+
 // tapctlMissing 包内没有 tapctl 就建不了专用网卡，换网卡重试无意义
 func (k *Kernel) tapctlMissing() bool {
 	if runtime.GOOS != "windows" {

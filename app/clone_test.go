@@ -83,8 +83,8 @@ func TestCloneEntryHandlerNotShadowed(t *testing.T) {
 // ---- v0.6.14 记住橙云域名 + 一键生成 lb1–lb8 + 写回面板 ----
 
 func TestV0614Version(t *testing.T) {
-	if version != "0.6.18" {
-		t.Errorf("version=%s want 0.6.18", version)
+	if version != "0.6.19" {
+		t.Errorf("version=%s want 0.6.19", version)
 	}
 	if compareVersions(version, "0.6.14") <= 0 {
 		t.Errorf("version=%s 应大于 0.6.14", version)

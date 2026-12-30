@@ -98,7 +98,7 @@ func TestProbeKeepaliveKernelExitedDistinguished(t *testing.T) {
 }
 
 func TestKeepaliveVersionAndUI(t *testing.T) {
-	if version != "0.6.18" {
+	if version != "0.6.19" {
 		t.Fatalf("version=%s", version)
 	}
 	for _, want := range []string{"已掉线，正在自动重连", "已掉线，自动重连没成", "setInterval"} {

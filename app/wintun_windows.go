@@ -10,7 +10,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
+	"unsafe"
 )
 
 // runTapctl 跑包内 tapctl.exe (与 openvpn 同版本 2.6.12 官方 MSI 提取)，
@@ -23,6 +25,46 @@ func (k *Kernel) runTapctl(ctx context.Context, args ...string) (string, error) 
 	hideWindow(cmd)
 	out, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(out)), err
+}
+
+// createAdapterViaWintunDLL 用包内 wintun.dll 的 WintunCreateAdapter
+// 建专用适配器 (v0.6.19)：dll 内嵌 WireGuard 签名驱动，干净机器上
+// 建卡即自动装驱动，补 tapctl 在无驱动机器上 DiInstallDevice
+// 0xe0000203 建不了卡的洞。pool 固定 "OpenVPN"，与 openvpn
+// --dev-node 打开适配器的口径对齐。建完立刻关句柄——适配器本身
+// 留在系统里给 openvpn 用，关句柄不删卡。
+func (k *Kernel) createAdapterViaWintunDLL(name string) error {
+	dllPath := filepath.Join(k.dir, "wintun.dll")
+	dll, err := syscall.LoadLibrary(dllPath)
+	if err != nil {
+		return fmt.Errorf("加载 wintun.dll 失败：%w", err)
+	}
+	defer syscall.FreeLibrary(dll)
+	create, err := syscall.GetProcAddress(dll, "WintunCreateAdapter")
+	if err != nil {
+		return fmt.Errorf("wintun.dll 里没有 WintunCreateAdapter：%w", err)
+	}
+	closeAdapter, err := syscall.GetProcAddress(dll, "WintunCloseAdapter")
+	if err != nil {
+		return fmt.Errorf("wintun.dll 里没有 WintunCloseAdapter：%w", err)
+	}
+	pool, err := syscall.UTF16PtrFromString("OpenVPN")
+	if err != nil {
+		return err
+	}
+	namePtr, err := syscall.UTF16PtrFromString(name)
+	if err != nil {
+		return err
+	}
+	handle, _, callErr := syscall.SyscallN(create,
+		uintptr(unsafe.Pointer(pool)),
+		uintptr(unsafe.Pointer(namePtr)),
+		0) // RequestedGUID=NULL，系统分配
+	if handle == 0 {
+		return fmt.Errorf("WintunCreateAdapter 失败：%v", callErr)
+	}
+	syscall.SyscallN(closeAdapter, handle)
+	return nil
 }
 
 // ensureDedicatedAdapter 保证第 n 块专用 wintun 适配器存在并启用，
@@ -65,6 +107,19 @@ func (k *Kernel) ensureDedicatedAdapter(ctx context.Context, n int) (string, err
 	if !adapterExists(parseTapctlList(out), name) {
 		k.appendLog("openvpn", fmt.Sprintf("[网卡] 建专用虚拟网卡 %s（只归本程序，不和别的 VPN/mihomo 抢）…", name))
 		cout, cerr := k.runTapctl(ctx, "create", "--hwid", "wintun", "--name", name)
+		if cerr != nil && isTapctlDriverMissingError(cout) {
+			// 干净机器没 wintun 驱动 (0xe0000203)：改走包内 wintun.dll
+			// 的 WintunCreateAdapter，dll 内嵌签名驱动、建卡自动装。
+			// pool 用 "OpenVPN" 与 openvpn --dev-node 打开口径对齐。
+			k.appendLog("openvpn", "[网卡] 系统里还没有 wintun 驱动，改用包内 wintun.dll 建专用虚拟网卡（自动装驱动）…")
+			if derr := k.createAdapterViaWintunDLL(name); derr == nil {
+				created = true
+				cerr = nil
+				k.appendLog("openvpn", fmt.Sprintf("[网卡] 专用虚拟网卡 %s 已用 wintun.dll 建好", name))
+			} else {
+				k.appendLog("openvpn", fmt.Sprintf("[网卡] wintun.dll 建卡也没成（%v），退回原报错", derr))
+			}
+		}
 		if cerr != nil {
 			// already exists = 网卡就在 (list 没认出的形态问题)，成功复用
 			// 并照常带 --dev-node，绝不退回无 dev-node (v0.4.4)
