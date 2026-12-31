@@ -27,6 +27,7 @@ type Kernel struct {
 	done            map[string]chan struct{} // 子进程退出信号，死了立刻判，不等超时
 	exitErr         map[string]error         // 子进程退出原因/退出码 (日志空时靠它定位，如缺 DLL)
 	warpPort        int                      // usque socks 动态端口 (v0.3.5 防残留占用固定口)
+	warpVerified    bool                     // usque 已探活 warp=on，切换时可复用不重探
 	logOffset       map[string]int64         // 本次启动在日志文件中的起始偏移 (判活只看本次段)
 	fwdLn           net.Listener             // WARP 本地转发器监听 (v0.4.0，见 startForwarder)
 	fwdPort         int                      // 转发器动态端口，openvpn remote 改指这里
@@ -41,6 +42,7 @@ type Kernel struct {
 	proxyPort       int                      // mihomo 实际 mixed 口 (避让后非 7890，0=未选)
 	controlPort     int                      // mihomo 实际控制口 (避让后非 9090，0=未选)
 	avoidReported   map[string]bool          // 本次运行已报过的避让日志行，启动/连接同文只报一次
+	switchCleanup   chan struct{}            // 免费切换异步清路由/恢复代理完成信号，加新路由前等它
 }
 
 // freePort 找一个空闲本地端口 (绑 0 让系统分配)，残留进程占了旧口也不撞
@@ -130,6 +132,16 @@ func (k *Kernel) startBinary(name, binary string, args ...string) error {
 	return nil
 }
 
+// running 进程是否在管且未退出。注意 stopProcess 会删 done 记录，
+// 停过的进程 exited() 返回 false——判 WARP 还活着必须用 running，
+// 否则恢复阶段拿已停的本地口试连全被拒绝 (2026-12-30 切换真机)。
+func (k *Kernel) running(name string) bool {
+	k.mu.Lock()
+	_, ok := k.procs[name]
+	k.mu.Unlock()
+	return ok && !k.exited(name)
+}
+
 func (k *Kernel) exited(name string) bool {
 	k.mu.Lock()
 	ch, ok := k.done[name]
@@ -214,6 +226,9 @@ func (k *Kernel) stop(name string) {
 // stopProcess 只停进程本体不碰转发器 (startBinary 内部换进程用)
 func (k *Kernel) stopProcess(name string) {
 	k.mu.Lock()
+	if name == "usque" {
+		k.warpVerified = false
+	}
 	c, ok := k.procs[name]
 	ch := k.done[name]
 	delete(k.procs, name)
@@ -397,6 +412,11 @@ func (k *Kernel) registerWarp(ctx context.Context) error {
 // -> 经 socks 探活 trace warp=on 才算通 (只看端口监听会假就绪)。
 // 旧设备探活全败时注销重注册一次 (安卓 v0.5.1 教训)。
 func (k *Kernel) StartWarp(ctx context.Context, logf func(string, ...any)) error {
+	if k.warpReusable() {
+		// 切换复用：WARP 已探活通且进程活着，不重启不重探全套
+		logf("WARP 前置复用已通的（本地口 %d），不重启", k.WarpPort())
+		return nil
+	}
 	if _, err := os.Stat(k.path("usque")); err != nil {
 		return fmt.Errorf("usque 内核未就位")
 	}
@@ -462,6 +482,9 @@ func (k *Kernel) startWarpSocks(ctx context.Context, logf func(string, ...any)) 
 		}
 		trace, err := probeViaSocks(warpPort)
 		if err == nil && (trace["warp"] == "on" || trace["warp"] == "plus") {
+			k.mu.Lock()
+			k.warpVerified = true
+			k.mu.Unlock()
 			return nil
 		}
 		if err != nil {
@@ -561,7 +584,7 @@ func (k *Kernel) StartMihomo(ctx context.Context, yaml string, logf func(string,
 			case <-ctx.Done():
 				k.stopProcess("mihomo")
 				return ctx.Err()
-			case <-time.After(300 * time.Millisecond):
+			case <-time.After(150 * time.Millisecond):
 			}
 		}
 		k.stopProcess("mihomo")
@@ -643,6 +666,15 @@ func buildOpenVPNConfigDNSMode(ovpnConfig string, warpFront bool, fwdPort int, d
 		"auth-user-pass": true,
 		// proto 由我们统一写：节点写 proto tcp / tcp-client / udp 都不留
 		"proto": true,
+		// 加密/认证对齐安卓极简口径 (v0.6.20-beta 韩国台)：安卓
+		// 只取节点 ca/cert/key，cipher/data-ciphers/auth 一律强制
+		// AES-128-CBC/SHA1，节点自带指令全丢。Windows 旧版保留
+		// 节点指令，个别台指令组合与 openvpn 2.6 冲突即连不上
+		// 而安卓能连。comp-lzo/ping 同理统一由我们写
+		"cipher": true, "data-ciphers": true, "data-ciphers-fallback": true,
+		"auth": true, "comp-lzo": true, "compress": true,
+		"ping": true, "ping-restart": true, "ping-exit": true,
+		"verb": true, "nobind": true, "persist-key": true, "persist-tun": true,
 	}
 	var body []string
 	inInline := false
@@ -685,7 +717,7 @@ func buildOpenVPNConfigDNSMode(ovpnConfig string, warpFront bool, fwdPort int, d
 	// connect-retry-max 2：转发器连不上时 openvpn 内部最多重试一轮，
 	// 不无限重启把 20 秒判死窗口耗在同一台上。
 	var head strings.Builder
-	head.WriteString("proto tcp-client\nauth-nocache\nauth-retry none\nconnect-retry 2 1\nconnect-retry-max 2\nresolv-retry 0\n")
+	head.WriteString("proto tcp-client\ncipher AES-128-CBC\ndata-ciphers AES-128-CBC\nauth SHA1\nping 3\nping-restart 45\nauth-nocache\nauth-retry none\nconnect-retry 2 1\nconnect-retry-max 2\nresolv-retry 0\n")
 	// 服务端推送的 block-outside-dns/register-dns 同样忽略 (慢且非必需)。
 	head.WriteString("pull-filter ignore \"block-outside-dns\"\npull-filter ignore \"register-dns\"\n")
 	if dnsPreset {
@@ -804,12 +836,16 @@ func ovpnRemoteTarget(ovpnConfig string) (string, int) {
 // (openvpn 自带 socks 用域名形式装 IP 字符串，usque/WARP 侧可能拒，
 // 这是改转发器法要避开的一点)。超时 8 秒，死目标快速判死换台。
 func dialViaSocks5(socksPort int, host string, port int) (net.Conn, error) {
-	d := &net.Dialer{Timeout: 8 * time.Second}
+	return dialViaSocks5Timeout(socksPort, host, port, 8*time.Second)
+}
+
+func dialViaSocks5Timeout(socksPort int, host string, port int, timeout time.Duration) (net.Conn, error) {
+	d := &net.Dialer{Timeout: timeout}
 	raw, err := d.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", socksPort))
 	if err != nil {
 		return nil, fmt.Errorf("连本地WARP口失败: %w", err)
 	}
-	raw.SetDeadline(time.Now().Add(8 * time.Second))
+	raw.SetDeadline(time.Now().Add(timeout))
 	fail := func(err error) (net.Conn, error) { raw.Close(); return nil, err }
 	if _, err := raw.Write([]byte{5, 1, 0}); err != nil {
 		return fail(err)
@@ -941,7 +977,7 @@ func (k *Kernel) appendLog(name, line string) {
 // 直连节点 IP 不再被误读成 WARP 阶段没生效 (v0.4.0 真机)。
 // StartOpenVPN 返回实际用的专用网卡名 (系统代理模式 mihomo
 // interface-name 要绑它)。global=false 不接管整机路由。
-func (k *Kernel) StartOpenVPN(ctx context.Context, ovpnConfig string, warpFront, global bool, label string) (string, error) {
+func (k *Kernel) StartOpenVPN(ctx context.Context, ovpnConfig string, warpFront, global, patient bool, label string) (string, error) {
 	if _, err := os.Stat(k.path("openvpn")); err != nil {
 		return "", fmt.Errorf("openvpn 内核未就位")
 	}
@@ -996,7 +1032,7 @@ func (k *Kernel) StartOpenVPN(ctx context.Context, ovpnConfig string, warpFront,
 	// 占死就换下一块 (LaobingHomeIP2/3) 同台重试，不整台放弃。
 	rebuilt := map[int]bool{}
 	for adapterTry := 1; ; {
-		err := k.startOpenVPNOnce(ctx, cfg, warpFront, nodeHost, fwdPort, adapterTry)
+		err := k.startOpenVPNOnce(ctx, cfg, warpFront, patient, nodeHost, fwdPort, adapterTry)
 		if err == nil {
 			local, peer := parseTunnelIfconfig(k.logSegment("openvpn"))
 			k.mu.Lock()
@@ -1030,7 +1066,7 @@ func (k *Kernel) StartOpenVPN(ctx context.Context, ovpnConfig string, warpFront,
 }
 
 // startOpenVPNOnce 用第 adapterTry 块专用适配器起一次 openvpn 并等隧道
-func (k *Kernel) startOpenVPNOnce(ctx context.Context, cfg string, warpFront bool, nodeHost string, fwdPort, adapterTry int) error {
+func (k *Kernel) startOpenVPNOnce(ctx context.Context, cfg string, warpFront, patient bool, nodeHost string, fwdPort, adapterTry int) error {
 	adapter, aerr := k.ensureDedicatedAdapter(ctx, adapterTry)
 	// 全局 TUN（wintun，需管理员）：拉取节点路由，整机走当前节点出口（任意节点都可全局，不只家宽）
 	args := []string{"--config", cfg, "--windows-driver", "wintun", "--disable-dco", "--verb", "3", "--mute", "20"}
@@ -1098,9 +1134,9 @@ func (k *Kernel) startOpenVPNOnce(ctx context.Context, cfg string, warpFront boo
 		}
 		if sig := ovpnProgressSignature(s); sig != bestSig {
 			bestSig, lastProgress = sig, time.Now()
-		} else if w := ovpnNoProgressWindow(s); time.Since(lastProgress) > w {
+		} else if w := ovpnNoProgressWindowFor(s, patient); time.Since(lastProgress) > w {
 			k.stop("openvpn")
-			return fmt.Errorf("免费节点%d秒无进展，换一台%s", int(w.Seconds()), fwdNote(warpFront, s))
+			return fmt.Errorf("%s%s", ovpnStuckReason(s, w), fwdNote(warpFront, s))
 		}
 		if k.exited("openvpn") {
 			return fmt.Errorf("免费节点进程退出（虚拟网卡需管理员运行），换一台%s", fwdNote(warpFront, s))
@@ -1109,7 +1145,7 @@ func (k *Kernel) startOpenVPNOnce(ctx context.Context, cfg string, warpFront boo
 		case <-ctx.Done():
 			k.stop("openvpn")
 			return ctx.Err()
-		case <-time.After(500 * time.Millisecond):
+		case <-time.After(200 * time.Millisecond):
 		}
 	}
 	k.stop("openvpn")
@@ -1120,7 +1156,7 @@ func (k *Kernel) startOpenVPNOnce(ctx context.Context, cfg string, warpFront boo
 // Initialization 之后的新增日志，出现 WSAECONNABORTED/Connection
 // reset/restarting 或进程退出即数据面已断，判死换台 (v0.4.6)
 func (k *Kernel) ovpnSettleAfterInit(ctx context.Context, warpFront bool) error {
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(1 * time.Second)
 	for time.Now().Before(deadline) {
 		if ctx.Err() != nil {
 			k.stop("openvpn")
@@ -1139,7 +1175,7 @@ func (k *Kernel) ovpnSettleAfterInit(ctx context.Context, warpFront bool) error 
 		case <-ctx.Done():
 			k.stop("openvpn")
 			return ctx.Err()
-		case <-time.After(300 * time.Millisecond):
+		case <-time.After(150 * time.Millisecond):
 		}
 	}
 	return nil
@@ -1238,6 +1274,27 @@ func ovpnOpened(s string) bool {
 
 // ovpnNoProgressWindow 无进展判死窗：opened 后本地 NETSH 每步可达
 // 14 秒，放宽 45 秒；PUSH_REPLY 后等开网卡放宽 20 秒；此前 8 秒快换。
+// ovpnStuckReason 无进展死因分层：TCP 都没建立=端口无回复（被拦/
+// 节点没应答）；TCP 通了卡 TLS/PUSH=握手层；AUTH 另有专行判死。
+func ovpnStuckReason(s string, w time.Duration) string {
+	if !strings.Contains(s, "TCP connection established") {
+		return fmt.Sprintf("TCP 连不上（%d秒无回复，节点端口可能被拦或没应答），换一台", int(w.Seconds()))
+	}
+	if !strings.Contains(s, "VERIFY OK") && !strings.Contains(s, "Peer Connection Initiated") {
+		return fmt.Sprintf("TCP 通了但 TLS 握手%d秒无进展，换一台", int(w.Seconds()))
+	}
+	return fmt.Sprintf("免费节点%d秒无进展，换一台", int(w.Seconds()))
+}
+
+// ovpnNoProgressWindowFor 无进展判死窗：点选台直连也只给 8 秒
+// (2026-12-30 16:46 真机：15 秒耐心窗两次等满白耗 32 秒，最后
+// WARP 一次就通；直连殿后只试一次，TCP 无回复快速判死)。
+// patient 参数保留签名兼容调用方，不再放宽。
+func ovpnNoProgressWindowFor(s string, patient bool) time.Duration {
+	_ = patient
+	return ovpnNoProgressWindow(s)
+}
+
 func ovpnNoProgressWindow(s string) time.Duration {
 	if ovpnOpened(s) {
 		return 45 * time.Second
@@ -1296,6 +1353,58 @@ func openvpnSocksBypassed(segment, remoteIP string, fwdPort int) bool {
 		fmt.Sprintf("Attempting to establish TCP connection with [AF_INET]127.0.0.1:%d", fwdPort))
 	direct := strings.Contains(segment, "Attempting to establish TCP connection with [AF_INET]"+remoteIP+":")
 	return direct && !viaSocks
+}
+
+// warpReusable WARP 已探活通且进程活着、本地口在：切换可直接
+// 复用，不重启 usque、不重探活全套（对齐安卓结链保持）。
+func (k *Kernel) warpReusable() bool {
+	k.mu.Lock()
+	verified, port := k.warpVerified, k.warpPort
+	k.mu.Unlock()
+	return verified && port > 0 && k.running("usque")
+}
+
+// StopForFreeSwitch 免费切换快速停旧连接：只停 openvpn/mihomo，
+// 保住已通的 usque 供新台复用；跳过清残留 PowerShell 枚举
+// (在管进程都登记着，残留清理是 9 秒空档主因)；清路由与恢复
+// 系统代理并行跑，不串行叠加。
+func (k *Kernel) StopForFreeSwitch() {
+	// 停进程并行；清路由/恢复代理转后台不阻塞试连（浪费目标≤10秒）。
+	// 顺序保证：addTunnelDefaultRoute 加新路由前等 switchCleanup，
+	// setSystemProxy 内部 proxyMu 串行化恢复与写入，不写错。
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); k.stop("openvpn") }()
+	go func() { defer wg.Done(); k.stop("mihomo") }()
+	wg.Wait()
+	done := make(chan struct{})
+	k.mu.Lock()
+	k.switchCleanup = done
+	k.mu.Unlock()
+	go func() {
+		defer close(done)
+		var w2 sync.WaitGroup
+		w2.Add(2)
+		go func() { defer w2.Done(); k.cleanupNetwork() }()
+		go func() { defer w2.Done(); setSystemProxy(false) }()
+		w2.Wait()
+	}()
+}
+
+// waitSwitchCleanup 等切换异步清理完成（加新路由/全局试连前调用，
+// 防迟到清理删掉新连接的路由）；无清理在跑直接返回。
+func (k *Kernel) waitSwitchCleanup(ctx context.Context) {
+	k.mu.Lock()
+	done := k.switchCleanup
+	k.mu.Unlock()
+	if done == nil {
+		return
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+	case <-time.After(15 * time.Second):
+	}
 }
 
 func (k *Kernel) StopAll() {

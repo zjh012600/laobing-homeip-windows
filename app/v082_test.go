@@ -29,7 +29,7 @@ func TestTapctlDriverMissingError(t *testing.T) {
 			t.Errorf("不应误认驱动缺失: %q", s)
 		}
 	}
-	if version != "0.6.19" {
-		t.Errorf("version=%s want 0.6.19", version)
+	if version != "0.6.20" {
+		t.Errorf("version=%s want 0.6.20", version)
 	}
 }

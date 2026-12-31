@@ -127,7 +127,11 @@ func apiDeleteNode(w http.ResponseWriter, r *http.Request) {
 		st.Proxies = g.Proxies
 	}
 	groups, filter := groupsPayload(), st.GroupFilter
+	connected := st.Connected
 	st.mu.Unlock()
+	if !connected {
+		job.clearStaleSuccessProgress() // 删节点后不留上次已连上文案
+	}
 	saveState()
 	jsonOut(w, map[string]any{"ok": true, "name": px.Name, "cloned": px.Cloned,
 		"groups": groups, "filter": filter})

@@ -170,6 +170,32 @@ func freeBlacklistIPs() map[string]bool {
 
 // probeFreeNodeTCP 本地直连探测节点 OpenVPN 端口延时 (列表测速状态)。
 // 只供参考：正式连接经 WARP 前置，直连不通 (如被限) 不代表连不上。
+// probeFreeNodeViaWarp 经已通 WARP 前置探活节点端口 (对齐安卓
+// 预探活：点选前就知道哪台经 WARP 可达)。超时 3 秒快速判，
+// 限并发由调用方控制，不抢连接带宽。返回 -1=不可达。
+func probeFreeNodeViaWarp(n Node, socksPort int) int64 {
+	port := freeNodePort(n)
+	start := time.Now()
+	c, err := dialViaSocks5Timeout(socksPort, n.IP, port, 3*time.Second)
+	if err != nil {
+		return -1
+	}
+	c.Close()
+	return time.Since(start).Milliseconds()
+}
+
+func freeNodePort(n Node) int {
+	if n.Port > 0 {
+		return n.Port
+	}
+	if cfg, err := base64.StdEncoding.DecodeString(n.OpenVPNConfigB64); err == nil {
+		if _, p := ovpnRemoteTarget(string(cfg)); p > 0 {
+			return p
+		}
+	}
+	return 443
+}
+
 func probeFreeNodeTCP(n Node) int64 {
 	port := n.Port
 	if port <= 0 {
@@ -226,7 +252,7 @@ func loadNodesFallback() ([]Node, string, bool) {
 	return nil, "", false
 }
 
-// fetchNodesRace 六源并行竞速，先解析成功者胜、其余取消。
+// fetchNodesRace 六源并行竞速：台数够的清单先到先得，小清单等更大源择优。
 // 此前串行逐源 8 秒超时：国内网络前几源被拦时，用户要干等
 // 24 秒才轮到能通的镜像，六源全拦要等 48 秒才报错。
 // transport 非 nil 时经它出站（经 WARP socks 拉清单用）。
@@ -262,18 +288,46 @@ func fetchNodesRace(ctx context.Context, transport *http.Transport) ([]Node, str
 			ch <- res{nodes: nodes, src: src, body: string(body)}
 		}(src)
 	}
+	// 择优不只拼快 (2026-12-31 00:26 反馈)：镜像曾产出只有 17 台的
+	// 小清单、又最快返回，先到先得就把新鲜的 90+ 台大清单挡在外面，
+	// 候选全挤在同一簇日本节点逐台撞墙。台数够 (≥40) 的先到先得；
+	// 先到的清单太小就多等 3 秒收其余源，取台数最多的一份。
+	const goodListSize = 40
 	var lastErr error
-	for range vpngateSources {
-		r := <-ch
-		if r.err == nil {
-			saveNodesDiskCache(r.body)
-			nodeCache, nodeCacheAt, nodeCacheSrc = r.nodes, time.Now(), r.src
-			return r.nodes, r.src, nil
+	var best *res
+	var grace <-chan time.Time
+	remaining := len(vpngateSources)
+	for remaining > 0 {
+		select {
+		case r := <-ch:
+			remaining--
+			if r.err != nil {
+				lastErr = r.err
+				if ctx.Err() != nil {
+					return nil, "", ctx.Err()
+				}
+				continue
+			}
+			if best == nil || len(r.nodes) > len(best.nodes) {
+				rr := r
+				best = &rr
+			}
+			if len(best.nodes) >= goodListSize {
+				saveNodesDiskCache(best.body)
+				nodeCache, nodeCacheAt, nodeCacheSrc = best.nodes, time.Now(), best.src
+				return best.nodes, best.src, nil
+			}
+			if grace == nil {
+				grace = time.After(3 * time.Second)
+			}
+		case <-grace:
+			remaining = 0
 		}
-		lastErr = r.err
-		if ctx.Err() != nil {
-			return nil, "", ctx.Err()
-		}
+	}
+	if best != nil {
+		saveNodesDiskCache(best.body)
+		nodeCache, nodeCacheAt, nodeCacheSrc = best.nodes, time.Now(), best.src
+		return best.nodes, best.src, nil
 	}
 	return nil, "", lastErr
 }
@@ -408,4 +462,174 @@ func flagEmoji(cc string) string {
 		return "🌐"
 	}
 	return string([]rune{rune(0x1F1E6 + int(a-'A')), rune(0x1F1E6 + int(b-'A'))})
+}
+
+// ---- 免费点选/切换 (v0.6.20-beta, 2026-12-30 真机截图) ----
+// Bug2 根因：列表按评分混排 TCP/UDP 节点，试连循环只试 proto tcp，
+// 点选的 UDP 台被静默跳过、从第一台自动候选开始跑，用户选韩国
+// 却连上日本且全程无解释。Bug1：已连时点切换，顶部状态仍显示
+// 「已连接」盖住正在切换，用户以为无反应；切换失败也没有回退提示。
+
+// tcpFreeNodes 免费连接只支持 TCP 节点 (内核统一 proto tcp-client，
+// WARP 前置 socks 也只转发 TCP)：列表只给能连的台，点哪台试哪台。
+func tcpFreeNodes(nodes []Node) []Node {
+	out := make([]Node, 0, len(nodes))
+	for _, n := range nodes {
+		if n.ProtoTCP {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// freeNodeLabel 点选/原节点的人话标签：国旗+国家代码+IP，清单里
+// 找不到就只显 IP。
+func freeNodeLabel(nodes []Node, ip string) string {
+	for _, n := range nodes {
+		if n.IP == ip {
+			return flagEmoji(n.CountryShort) + n.CountryShort + " " + ip
+		}
+	}
+	return ip
+}
+
+// freePickProblem 点选台为什么根本试不了：不在清单 / UDP 协议。
+// 空串=可以试。旧版这两种都静默跳过改自动选，用户无从知道。
+func freePickProblem(nodes []Node, pickIP string) string {
+	if pickIP == "" {
+		return ""
+	}
+	for _, n := range nodes {
+		if n.IP == pickIP {
+			if !n.ProtoTCP {
+				return "是 UDP 协议节点，本程序免费连接只支持 TCP 节点（WARP 前置只能转发 TCP），这台连不了"
+			}
+			return ""
+		}
+	}
+	return "已不在最新清单里（节点下线或清单刷新了）"
+}
+
+type freePhase struct {
+	warp   bool
+	onlyIP string // 非空=本阶段只试这一台（点选/恢复原节点）
+}
+
+// freeSwitchPlan 试连阶段计划：
+//   - 切换（已连免费且点选另一台）：只试 点选台(WARP→直连)，
+//     都不通再只试 原节点(WARP→直连) 恢复，不随机换台冒充切换成功。
+//   - 其它：WARP 阶段整轮候选（点选排第一）→直连阶段整轮。
+//
+// freePickPort 点选台的 remote 端口 (清单里找不到返回 0)
+func freePickPort(nodes []Node, pickIP string) int {
+	for _, n := range nodes {
+		if n.IP == pickIP {
+			return n.Port
+		}
+	}
+	return 0
+}
+
+// 点选/切换一律 WARP 前置先行、直连殿后只试一次 (2026-12-30
+// 16:46 真机纠正直连先行口径)：韩国 995 直连两次各等满 15 秒
+// 全灭，最后 WARP 前置连 995 一次就通——非 443 经 WARP 并非
+// 必死，直连先行白耗 32 秒。pickPort 保留签名供日志/调用方，
+// 不再决定顺序。
+func freeSwitchPlan(pickIP, prevIP string, warpOK bool) []freePhase {
+	return freeSwitchPlanPort(pickIP, prevIP, warpOK, 443)
+}
+
+func freeSwitchPlanPort(pickIP, prevIP string, warpOK bool, pickPort int) []freePhase {
+	_ = pickPort
+	// 点选台 WARP 给两次机会 (2026-12-30 16:55 真机)：非 443 经
+	// WARP 时通时不通 (上一轮韩国 995 一次通、这一轮 8 秒超时)，
+	// 瞬时失败重试一次再直连/换台，不一棍子打死用户点选的台。
+	if pickIP != "" && prevIP != "" && pickIP != prevIP {
+		var plan []freePhase
+		if warpOK {
+			plan = append(plan, freePhase{true, pickIP}, freePhase{true, pickIP})
+		}
+		plan = append(plan, freePhase{false, pickIP})
+		if warpOK {
+			plan = append(plan, freePhase{true, prevIP})
+		}
+		plan = append(plan, freePhase{false, prevIP})
+		return plan
+	}
+	if pickIP != "" && prevIP == "" {
+		// 断开后直选：点选台 WARP 两次→直连一次，都不通再整轮
+		// 自动换台 (整轮里跳过已失败的点选台，不试第三次)
+		if warpOK {
+			return []freePhase{{true, pickIP}, {true, pickIP}, {false, pickIP}, {true, ""}, {false, ""}}
+		}
+		return []freePhase{{false, pickIP}, {false, ""}}
+	}
+	if warpOK {
+		return []freePhase{{true, ""}, {false, ""}}
+	}
+	return []freePhase{{false, ""}}
+}
+
+// cachedFreeNodesFresh 直选复用新鲜清单：内存清单 10 分钟内且
+// 点选台在里面就不重拉 (列表刚加载过、用户看着点选的台就在
+// 手边，重拉竞速白耗数秒)。返回副本防排序污染缓存。
+func cachedFreeNodesFresh(pickIP string) ([]Node, string, bool) {
+	if pickIP == "" || len(nodeCache) == 0 || time.Since(nodeCacheAt) >= 10*time.Minute {
+		return nil, "", false
+	}
+	for _, n := range nodeCache {
+		if n.IP == pickIP {
+			out := make([]Node, len(nodeCache))
+			copy(out, nodeCache)
+			return out, nodeCacheSrc + "（复用新鲜清单，未重拉）", true
+		}
+	}
+	return nil, "", false
+}
+
+// cachedFreeNodesForSwitch 切换复用现有清单：已连免费时点选台与
+// 原节点都在内存清单里就不重拉（清单可能已过 10 分钟缓存期，
+// 但点选台是用户刚在列表里点的、原节点正在连，配置都在手边；
+// 重拉一轮竞速白耗数秒）。返回副本防排序污染缓存。
+func cachedFreeNodesForSwitch(pickIP, prevIP string) ([]Node, string, bool) {
+	if pickIP == "" || prevIP == "" || len(nodeCache) == 0 {
+		return nil, "", false
+	}
+	foundPick, foundPrev := false, false
+	for _, n := range nodeCache {
+		if n.IP == pickIP {
+			foundPick = true
+		}
+		if n.IP == prevIP {
+			foundPrev = true
+		}
+	}
+	if !foundPick || !foundPrev {
+		return nil, "", false
+	}
+	out := make([]Node, len(nodeCache))
+	copy(out, nodeCache)
+	return out, nodeCacheSrc + "（切换复用现有清单，未重拉）", true
+}
+
+// freeRestoreStage 切换失败恢复原节点的阶段文案（大白话明说）。
+func freeRestoreStage(pickLabel, prevLabel, exitIP, via string) string {
+	return fmt.Sprintf("⚠️ 你点选的 %s 没连上，已恢复原来节点 %s，出口 %s（%s）", pickLabel, prevLabel, exitIP, via)
+}
+
+// freeAutoSwapStage 未连接点选失败、自动换台连上时的阶段文案。
+func freeAutoSwapStage(pickLabel, nodeLabel, exitIP, via string) string {
+	return fmt.Sprintf("✅ 已连上：%s 出口 %s（%s）——你点选的 %s 没连上，自动换的这台", nodeLabel, exitIP, via, pickLabel)
+}
+
+// laterPhaseNeedsWarp 本阶段之后还有没有 WARP 阶段：切换计划里
+// 点选台 WARP 失败后还要恢复原节点走 WARP，阶段间停 usque 会把
+// 恢复路径的本地口弄没（2026-12-30 真机 refused），必须保活。
+func laterPhaseNeedsWarp(phases []freePhase, idx int) bool {
+	for _, p := range phases[idx+1:] {
+		if p.warp {
+			return true
+		}
+	}
+	return false
 }

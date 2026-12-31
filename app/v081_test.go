@@ -11,8 +11,8 @@ import (
 //  2. 组头 ' 个节点'+ +(...) 一元加把文案转成 NaN。
 //  3. 自动组名是域名:端口，组头须只显短名。
 func TestV081CloneButtonAndHeader(t *testing.T) {
-	if version != "0.6.19" {
-		t.Errorf("version=%s want 0.6.19", version)
+	if version != "0.6.20" {
+		t.Errorf("version=%s want 0.6.20", version)
 	}
 	if n := strings.Count(uiHTML, "let refreshing=false"); n != 1 {
 		t.Errorf("let refreshing 出现 %d 次，跨 script 重复声明会整段失效", n)

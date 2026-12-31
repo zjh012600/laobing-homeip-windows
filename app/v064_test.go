@@ -36,7 +36,7 @@ func TestV064FreeSysProxyRoute(t *testing.T) {
 		}
 	}
 	win, _ := os.ReadFile("wintun_windows.go")
-	for _, want := range []string{"addTunnelDefaultRoute", `"metric", "9999"`, "NextHop", "Remove-NetRoute"} {
+	for _, want := range []string{"addTunnelDefaultRoute", "-RouteMetric 9999", "NextHop", "Remove-NetRoute"} {
 		if !strings.Contains(string(win), want) {
 			t.Errorf("wintun_windows.go missing %q", want)
 		}

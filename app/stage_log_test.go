@@ -24,8 +24,9 @@ func TestStagefSetsStageAndLine(t *testing.T) {
 	waitJobDone(t)
 	job.mu.Lock()
 	defer job.mu.Unlock()
-	if !strings.Contains(job.stage, "阶段2/2·直连回退 第1/5台") {
-		t.Fatalf("阶段大字不对: %q", job.stage)
+	// v0.6.20-beta：任务失败收尾阶段大字改「没连上」，阶段行留在 lines
+	if !strings.Contains(job.stage, "没连上") {
+		t.Fatalf("失败阶段大字不对: %q", job.stage)
 	}
 	joined := strings.Join(job.lines, "\n")
 	if !strings.Contains(joined, "阶段1/2·WARP前置") || !strings.Contains(joined, "阶段2/2·直连回退") {

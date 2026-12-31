@@ -5,7 +5,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -239,34 +238,20 @@ func (k *Kernel) addTunnelDefaultRoute(ctx context.Context, adapter, peer string
 	if peer == "" {
 		return fmt.Errorf("没解析到隧道网关 IP（PUSH_REPLY ifconfig），系统代理出站无路可走")
 	}
-	idx := 0
-	if ifaces, err := net.Interfaces(); err == nil {
-		for _, ifc := range ifaces {
-			if strings.EqualFold(ifc.Name, adapter) {
-				idx = ifc.Index
-			}
-		}
+	k.waitSwitchCleanup(ctx) // 切换异步清路由先落完，防删新路由
+	// 删旧默认路由+加新路由+回读合并一次 PowerShell（旧版两次
+	// PowerShell+route.exe 三连，启动开销叠出数秒浪费）
+	script := fmt.Sprintf("Get-NetRoute -InterfaceAlias '%s' -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue; "+
+		"New-NetRoute -InterfaceAlias '%s' -DestinationPrefix '0.0.0.0/0' -NextHop '%s' -RouteMetric 9999 -ErrorAction Stop | Out-Null; "+
+		"(Get-NetRoute -InterfaceAlias '%s' -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object -First 1).NextHop",
+		adapter, adapter, peer, adapter)
+	cmd := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", script)
+	hideWindow(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		return fmt.Errorf("给隧道网卡加默认路由失败：%v", err)
 	}
-	if idx == 0 {
-		return fmt.Errorf("找不到隧道网卡 %s 的接口序号", adapter)
-	}
-	// 删这块网卡上旧的默认路由 (上一台残留)，再加经新对端的
-	del := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command",
-		fmt.Sprintf("Get-NetRoute -InterfaceAlias '%s' -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue", adapter))
-	hideWindow(del)
-	del.Run()
-	add := exec.CommandContext(ctx, "route", "add", "0.0.0.0", "mask", "0.0.0.0", peer,
-		"metric", "9999", "if", fmt.Sprint(idx))
-	hideWindow(add)
-	if out, err := add.CombinedOutput(); err != nil {
-		return fmt.Errorf("给隧道网卡加默认路由失败：%v %s", err, strings.TrimSpace(string(out)))
-	}
-	// 回读确认：这块网卡默认路由的下一跳必须是隧道对端
-	chk := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command",
-		fmt.Sprintf("(Get-NetRoute -InterfaceAlias '%s' -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object -First 1).NextHop", adapter))
-	hideWindow(chk)
-	out, err := chk.Output()
-	if err != nil || strings.TrimSpace(string(out)) != peer {
+	if strings.TrimSpace(string(out)) != peer {
 		return fmt.Errorf("隧道默认路由回读不对（期望下一跳 %s，实际 %q）", peer, strings.TrimSpace(string(out)))
 	}
 	k.appendLog("openvpn", fmt.Sprintf("[网卡] 系统代理模式：已给 %s 加高 metric 默认路由经隧道网关 %s（整机仍走物理网卡，不全局）", adapter, peer))

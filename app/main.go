@@ -32,7 +32,7 @@ var iconICO []byte
 //go:embed icon.png
 var iconPNG []byte
 
-const version = "0.6.19"
+const version = "0.6.20"
 const listen = "127.0.0.1:18089"
 
 type State struct {
@@ -286,11 +286,20 @@ func apiPrefs(w http.ResponseWriter, r *http.Request) {
 		st.Health, st.HealthDetail = "", ""
 		st.FreeCurrentIP = ""
 		st.mu.Unlock()
+		job.clearProgress() // 改设置自动断开，进度区同步清 (v0.6.20-beta)
 		disconnected = true
 	}
 	// 切页隔离 (v0.3.9)：切到别的模式页，旧模式的连接任务取消，
 	// 不能在后台继续跑、改状态、串日志 (免费连不通切服务器真机混乱)
 	cancelled := tabChanged && jobCancelIfMode(req.Tab)
+	if tabChanged {
+		st.mu.Lock()
+		connected := st.Connected
+		st.mu.Unlock()
+		if !connected {
+			job.clearStaleSuccessProgress()
+		}
+	}
 	saveState()
 	warn := ""
 	if req.Opts != nil && req.Opts.TUN && req.Opts.SysProxy {
@@ -370,6 +379,17 @@ func apiDeleteGroup(w http.ResponseWriter, r *http.Request) {
 	if !deleteGroup(req.ID) {
 		jsonOut(w, map[string]any{"ok": false, "error": "这一组已经不在了，刷新看看"})
 		return
+	}
+	// 删组后进度区不留已删连接的成功文案 (v0.6.20-beta)：删的正是
+	// 已连组全清；未连接时清残留成功文案，删光配置也不再显示上次连接。
+	st.mu.Lock()
+	stillConnected := st.Connected
+	st.mu.Unlock()
+	if wasConnected || !stillConnected {
+		job.clearStaleSuccessProgress()
+		if wasConnected {
+			job.clearProgress()
+		}
 	}
 	saveState()
 	st.mu.Lock()
@@ -535,6 +555,7 @@ func apiNodes(w http.ResponseWriter, r *http.Request) {
 		jsonOut(w, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
+	nodes = tcpFreeNodes(nodes) // 只列能连的 TCP 台，点哪台试哪台 (v0.6.20-beta)
 	total := len(nodes)
 	if len(nodes) > 30 {
 		nodes = nodes[:30]
@@ -565,8 +586,16 @@ func apiFreeLatency(w http.ResponseWriter, r *http.Request) {
 		want = want[:30]
 	}
 	out := map[string]int64{}
+	// 预探活对齐安卓：WARP 已通就经 WARP 探 (点选前知道哪台经
+	// WARP 可达)，没通才直连探。限并发 6、单台 3 秒，不阻塞
+	// 列表显示、不抢连接带宽。
+	via := "direct"
+	warpPort := 0
+	if kernel.warpReusable() {
+		via, warpPort = "warp", kernel.WarpPort()
+	}
 	var mu sync.Mutex
-	sem := make(chan struct{}, 8)
+	sem := make(chan struct{}, 6)
 	var wg sync.WaitGroup
 	for _, ip := range want {
 		n, ok := byIP[ip]
@@ -578,14 +607,19 @@ func apiFreeLatency(w http.ResponseWriter, r *http.Request) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			ms := probeFreeNodeTCP(n)
+			var ms int64
+			if via == "warp" {
+				ms = probeFreeNodeViaWarp(n, warpPort)
+			} else {
+				ms = probeFreeNodeTCP(n)
+			}
 			mu.Lock()
 			out[n.IP] = ms
 			mu.Unlock()
 		}(n)
 	}
 	wg.Wait()
-	jsonOut(w, map[string]any{"ok": true, "latency": out})
+	jsonOut(w, map[string]any{"ok": true, "latency": out, "via": via})
 }
 
 // apiPair 统一导入入口：自家面板订阅链接 / 通用订阅链接 / 单节点链接都粘这里。
@@ -659,6 +693,10 @@ func runConnect(ctx context.Context, logf, stagef func(string, ...any), req conn
 		st.FreeSelectedIP = req.FreeIP
 	}
 	freePick, freeLast := st.FreeSelectedIP, st.FreeLastIP
+	prevFreeIP := ""
+	if st.Connected && st.Mode == "free" {
+		prevFreeIP = st.FreeCurrentIP // 切换失败恢复原节点用 (v0.6.20-beta)
+	}
 	if req.Mode == "free" && req.FreeIP == "" {
 		freePick = "" // 一键连接不沿用旧点选，自动选 (上次连通优先)
 	}
@@ -676,10 +714,25 @@ func runConnect(ctx context.Context, logf, stagef func(string, ...any), req conn
 	}
 	st.FreeCurrentIP = ""
 	st.mu.Unlock()
+	if req.Mode == "free" && freePick != "" {
+		// 点击立即有反馈：不等拉清单/备网卡，进度区先明说在连哪台
+		if prevFreeIP != "" && prevFreeIP != freePick {
+			stagef("⏳ 正在切换到你点选的节点 %s…（连不上会恢复原来节点 %s）", freePick, prevFreeIP)
+		} else {
+			stagef("⏳ 正在连你点选的节点 %s…", freePick)
+		}
+	}
 	cancelLatency() // 连接优先：先停测速，不让测速占满网络/内核
 	saveState()
 	var notes []string
-	kernel.StopAll()
+	// 免费切换快速路径 (2026-12-30 16:46 提速)：只停旧隧道、保住
+	// 已通 WARP、跳过清残留枚举，消点切换后 9 秒空档
+	freeSwitching := req.Mode == "free" && prevFreeIP != "" && freePick != "" && freePick != prevFreeIP
+	if freeSwitching {
+		kernel.StopForFreeSwitch()
+	} else {
+		kernel.StopAll()
+	}
 	if req.Mode != "free" {
 		// 服务器/导入连接前清残留 (含跨版本目录孤儿，v0.6.11)；
 		// StartMihomo 前还有端口闸门兜底确认释放
@@ -714,34 +767,59 @@ func runConnect(ctx context.Context, logf, stagef func(string, ...any), req conn
 		// 并行准备 (v0.4.7 提速)：拉清单 / WARP 注册探活 / 清残留+网卡
 		// 确认+DNS 预置三条线同时跑，不再串行叠加 (真机串行约 26 秒，
 		// 其中清单+WARP 约 6 秒、网卡确认 4 秒全在关键路径上)
-		stagef("【准备】拉清单、连 WARP 前置、备虚拟网卡，三件事同时进行…")
-		type nodesRes struct {
-			nodes []Node
-			src   string
-			err   error
-		}
-		nodesCh := make(chan nodesRes, 1)
-		go func() {
-			ns, src, err := fetchNodesCtx(ctx)
-			nodesCh <- nodesRes{ns, src, err}
-		}()
-		warpCh := make(chan error, 1)
-		go func() { warpCh <- kernel.StartWarp(ctx, logf) }()
-		prepCh := make(chan struct{}, 1)
-		go func() {
+		var nodes []Node
+		var src string
+		var err error
+		var warpErr error
+		if cn, csrc, ok := cachedFreeNodesForSwitch(freePick, prevFreeIP); freeSwitching && ok {
+			// 切换复用：清单不重拉、网卡已在用不重备，WARP 已通
+			// StartWarp 直接复用返回（没通才真启动）
+			nodes, src = cn, csrc
+			stagef("【准备】切换复用现有清单与已通 WARP，直接连点选台…")
+			warpErr = kernel.StartWarp(ctx, logf)
+		} else if cn, csrc, ok := cachedFreeNodesFresh(freePick); ok {
+			// 直选复用新鲜清单：不重拉，只并行起 WARP+备网卡
+			nodes, src = cn, csrc
+			stagef("【准备】复用新鲜清单，连 WARP 前置、备虚拟网卡…")
+			warpCh := make(chan error, 1)
+			go func() { warpCh <- kernel.StartWarp(ctx, logf) }()
 			for _, line := range kernel.cleanupResidualKernels() {
 				logf("🧹 %s", line)
 			}
-			// 网卡确认+DNS 预置提前做，试节点时 ensure 直接命中缓存
 			if _, err := kernel.ensureDedicatedAdapter(ctx, 1); err != nil {
 				logf("⚠️ 虚拟网卡预备没成（%v），连节点时再试", err)
 			}
-			prepCh <- struct{}{}
-		}()
-		nr := <-nodesCh
-		nodes, src, err := nr.nodes, nr.src, nr.err
-		warpErr := <-warpCh
-		<-prepCh
+			warpErr = <-warpCh
+		} else {
+			stagef("【准备】拉清单、连 WARP 前置、备虚拟网卡，三件事同时进行…")
+			type nodesRes struct {
+				nodes []Node
+				src   string
+				err   error
+			}
+			nodesCh := make(chan nodesRes, 1)
+			go func() {
+				ns, src, err := fetchNodesCtx(ctx)
+				nodesCh <- nodesRes{ns, src, err}
+			}()
+			warpCh := make(chan error, 1)
+			go func() { warpCh <- kernel.StartWarp(ctx, logf) }()
+			prepCh := make(chan struct{}, 1)
+			go func() {
+				for _, line := range kernel.cleanupResidualKernels() {
+					logf("🧹 %s", line)
+				}
+				// 网卡确认+DNS 预置提前做，试节点时 ensure 直接命中缓存
+				if _, err := kernel.ensureDedicatedAdapter(ctx, 1); err != nil {
+					logf("⚠️ 虚拟网卡预备没成（%v），连节点时再试", err)
+				}
+				prepCh <- struct{}{}
+			}()
+			nr := <-nodesCh
+			nodes, src, err = nr.nodes, nr.src, nr.err
+			warpErr = <-warpCh
+			<-prepCh
+		}
 		// v0.6.7：直连清单没拉到新鲜的（只剩本地缓存/内置种子兜底，
 		// 或兜底都坏了），但 WARP 前置已通——改经 WARP 出口拉一份
 		// 新鲜清单。2026-12-27 20:47 反馈正是 WARP 已连上、清单
@@ -780,14 +858,32 @@ func runConnect(ctx context.Context, logf, stagef func(string, ...any), req conn
 		} else {
 			logf("清单拉到 %d 台（来源 %s，其中 443 端口 %d 台），无上次连通记录，按 443 优先、同网段打散试", len(nodes), src, n443)
 		}
+		// 点选台试不了（UDP/已下线）明说，不静默跳过改自动选：
+		// 旧版点韩国 UDP 台被跳过、从日本自动候选跑起，用户无从知道
+		pickLabel := freeNodeLabel(nodes, freePick)
+		prevLabel := freeNodeLabel(nodes, prevFreeIP)
+		pickFailed := false
+		if prob := freePickProblem(nodes, freePick); prob != "" {
+			pickFailed = true
+			if prevFreeIP != "" && prevFreeIP != freePick {
+				stagef("⚠️ 你点选的 %s %s，正在恢复原来节点 %s…", pickLabel, prob, prevLabel)
+			} else {
+				stagef("⚠️ 你点选的 %s %s，自动换台试…", pickLabel, prob)
+			}
+			logf("⚠️ 你点选的 %s %s", pickLabel, prob)
+		}
 		// 两阶段：WARP前置优先，整阶段不通回退直连再试一轮 (安卓版同口径；
-		// v0.3.1 只试 WARP 一条路，WARP 挂了免费连接必挂)
-		phases := []bool{false}
+		// v0.3.1 只试 WARP 一条路，WARP 挂了免费连接必挂)。
+		// 切换时只试 点选台→原节点，不随机换台 (freeSwitchPlan)。
 		if ctx.Err() != nil {
 			return map[string]any{"ok": false, "error": "已取消或超时"}
 		}
+		pickPort := freePickPort(nodes, freePick)
+		phases := freeSwitchPlanPort(freePick, prevFreeIP, warpErr == nil, pickPort)
+		if freePick != "" && pickPort > 0 && pickPort != 443 {
+			logf("你点选的节点端口 %d 不是 443：照样 WARP 前置先行（非 443 经 WARP 时通时不通，给两次机会），直连殿后只试一次", pickPort)
+		}
 		if warpErr == nil {
-			phases = []bool{true, false}
 			notes = append(notes, "WARP前置已通（出口探活 warp=on）")
 			logf("✅ WARP 前置已通，开始逐台连免费家宽节点")
 		} else {
@@ -795,8 +891,17 @@ func runConnect(ctx context.Context, logf, stagef func(string, ...any), req conn
 			logf("⚠️ WARP 前置没通（%v），改直连试", warpErr)
 		}
 		var lastErr error
+		pickWarpTries := 0     // 点选台 WARP 第几次机会 (第二次明说重试)
 		warpRestarted := false // WARP 阶段 usque 中途死了只重启一次 (v0.6.5)
-		for _, warp := range phases {
+		for phaseIdx, phase := range phases {
+			warp, onlyIP := phase.warp, phase.onlyIP
+			if warp && !kernel.running("usque") && warpErr == nil {
+				// 恢复原节点的 WARP 阶段：上一阶段停过 usque，重新拉起
+				if rerr := kernel.StartWarp(ctx, logf); rerr != nil {
+					logf("⚠️ WARP 前置重新拉起没成（%v），本阶段跳过", rerr)
+					continue
+				}
+			}
 			// 候选数 (v0.4.8)：旧版每阶段只试 5 台，非 443 占名额
 			// 白等超时后真候选没剩几台。443 优先后扩大到 WARP 10 台、
 			// 直连 8 台；快失败 (AUTH/超时约 8 秒) 下总时长仍在
@@ -804,6 +909,31 @@ func runConnect(ctx context.Context, logf, stagef func(string, ...any), req conn
 			maxTry := 8
 			if warp {
 				maxTry = 10
+			}
+			if onlyIP != "" {
+				maxTry = 1 // 点选/恢复阶段只试这一台
+				viaName := "直连"
+				if warp {
+					viaName = "WARP前置"
+				}
+				if onlyIP == prevFreeIP && freePick != prevFreeIP {
+					stagef("⚠️ 你点选的 %s 没连上，正在恢复原来节点 %s（%s）…", pickLabel, prevLabel, viaName)
+				} else if warp && onlyIP == freePick {
+					pickWarpTries++
+					if pickWarpTries > 1 {
+						stagef("⏳ 你点选的 %s 经 WARP 第一次没连上，再试一次（非 443 经 WARP 时通时不通）…", pickLabel)
+						logf("点选台经 WARP 第一次超时，给第二次机会重试")
+					} else if prevFreeIP != "" {
+						stagef("⏳ 正在切换到你点选的节点 %s（%s）…", pickLabel, viaName)
+					} else {
+						stagef("⏳ 正在连你点选的节点 %s（%s）…", pickLabel, viaName)
+					}
+				} else if prevFreeIP != "" {
+					stagef("⏳ 正在切换到你点选的节点 %s（%s）…", pickLabel, viaName)
+				} else {
+					stagef("⏳ 正在连你点选的节点 %s（%s）…", pickLabel, viaName)
+				}
+			} else if warp {
 				stagef("【阶段1/2·WARP前置】经本地转发器走 WARP 连免费节点，443 端口优先，每台8秒无进展换台（共试%d台）", maxTry)
 			} else if len(phases) > 1 {
 				stagef("【阶段2/2·直连回退】WARP 阶段没通，改直连免费节点（无 WARP 前置，openvpn 直连节点IP是正常的），443 优先（共试%d台）", maxTry)
@@ -834,11 +964,21 @@ func runConnect(ctx context.Context, logf, stagef func(string, ...any), req conn
 				if tried >= maxTry {
 					break
 				}
-				cfgBytes, err := base64.StdEncoding.DecodeString(n.OpenVPNConfigB64)
-				if err != nil || !strings.Contains(string(cfgBytes), "proto tcp") {
+				if onlyIP != "" && n.IP != onlyIP {
 					continue
 				}
-				if honorBL && n.IP != freePick {
+				if onlyIP == "" && freePick != "" && n.IP == freePick && pickFailed {
+					continue // 点选台已试满 (WARP 两次+直连一次)，整轮不试第三次
+				}
+				cfgBytes, err := base64.StdEncoding.DecodeString(n.OpenVPNConfigB64)
+				if err != nil || !strings.Contains(string(cfgBytes), "proto tcp") {
+					if n.IP == freePick {
+						pickFailed = true
+						logf("⚠️ 你点选的 %s 不是 TCP 节点，本程序连不了，跳过", pickLabel)
+					}
+					continue
+				}
+				if honorBL && n.IP != freePick && n.IP != onlyIP {
 					st.mu.Lock()
 					bl := freeBlacklistedLocked(n.IP, warp, time.Now())
 					st.mu.Unlock()
@@ -855,7 +995,7 @@ func runConnect(ctx context.Context, logf, stagef func(string, ...any), req conn
 				// 转发器连本地口全被拒绝、10 台白试约 47 秒才转直连。
 				// 每台开试前查进程：死了重启一次 WARP，再不行提前结束
 				// 本阶段转直连，不拿死口逐台试。
-				if warp && kernel.exited("usque") {
+				if warp && !kernel.running("usque") {
 					if warpRestarted {
 						logf("⚠️ WARP 前置进程又退出了，提前结束 WARP 阶段转直连，不再逐台白试")
 						break
@@ -869,6 +1009,9 @@ func runConnect(ctx context.Context, logf, stagef func(string, ...any), req conn
 					logf("✅ WARP 前置已重启并探活通过，继续逐台连")
 				}
 				tried++
+				if pickFailed && freePick != "" && n.IP != freePick && onlyIP == "" {
+					logf("↪ 你点选的 %s 没连上，自动换 %s %s 试", pickLabel, n.CountryShort, n.IP)
+				}
 				pickTag := ""
 				if freePick != "" && n.IP == freePick {
 					pickTag = "·你点选的"
@@ -885,7 +1028,11 @@ func runConnect(ctx context.Context, logf, stagef func(string, ...any), req conn
 					label = fmt.Sprintf("直连 第%d/%d台%s %s%s %s:%d", tried, maxTry, pickTag, flagEmoji(n.CountryShort), n.CountryShort, n.IP, n.Port)
 					stagef("【%s】评分%d ping%dms，直连（无 WARP 前置），等隧道起来…", label, n.Score, n.Ping)
 				}
-				adapter, err := kernel.StartOpenVPN(ctx, string(cfgBytes), warp, freeGlobal, label)
+				if freeGlobal {
+					kernel.waitSwitchCleanup(ctx) // 全局模式迟到清理会删 def1 路由，试连前等落完
+				}
+				patient := false // 直连殿后只试一次、8 秒快速判死，不再 15 秒耐心窗
+				adapter, err := kernel.StartOpenVPN(ctx, string(cfgBytes), warp, freeGlobal, patient, label)
 				if err != nil {
 					lastErr = err
 					if strings.Contains(err.Error(), "AUTH_FAILED") {
@@ -893,6 +1040,9 @@ func runConnect(ctx context.Context, logf, stagef func(string, ...any), req conn
 						logf("✗ 这台没连上：%v，已记黑名单 30 分钟（同阶段跳过），换下一台", err)
 					} else {
 						logf("✗ 这台没连上：%v，换下一台", err)
+					}
+					if n.IP == freePick {
+						pickFailed = true
 					}
 					kernel.stop("openvpn")
 					continue
@@ -904,12 +1054,18 @@ func runConnect(ctx context.Context, logf, stagef func(string, ...any), req conn
 					if err := kernel.addTunnelDefaultRoute(ctx, adapter, kernel.TunnelPeer()); err != nil {
 						lastErr = fmt.Errorf("系统代理路由没加上：%v", err)
 						logf("✗ %v，换下一台", lastErr)
+						if n.IP == freePick {
+							pickFailed = true
+						}
 						kernel.stop("openvpn")
 						continue
 					}
 					if err := kernel.StartMihomo(ctx, freeSysProxyYAML(adapter, req.Opts.ChinaDirect), logf); err != nil {
 						lastErr = fmt.Errorf("系统代理口没起来：%v", err)
 						logf("✗ %v，换下一台", lastErr)
+						if n.IP == freePick {
+							pickFailed = true
+						}
 						kernel.stop("mihomo")
 						kernel.stop("openvpn")
 						continue
@@ -924,31 +1080,52 @@ func runConnect(ctx context.Context, logf, stagef func(string, ...any), req conn
 				// 不等探活两轮耗满才换台
 				var exit map[string]string
 				var perr error
+				// 反验没偷偷全局的直连探活与经代理验出口并行跑，
+				// 不串行叠加；出口真值仍以经代理回读为准
+				type probeRes struct {
+					out map[string]string
+					err error
+				}
+				directCh := make(chan probeRes, 1)
+				if !freeGlobal {
+					go func() {
+						d, derr := probeDirect(ctx)
+						directCh <- probeRes{d, derr}
+					}()
+				}
 				if freeGlobal {
 					exit, perr = kernel.probeExitFast(ctx)
 				} else {
 					exit, perr = probeViaProxy(ctx)
-					if perr == nil {
-						// 反验没偷偷全局：不读系统代理的出口应是本机，
-						// 与家宽出口相同说明路由被接管/残留，明说不装
-						if d, derr := probeDirect(ctx); derr == nil {
-							if d["ip"] == exit["ip"] {
-								logf("⚠️ 不读系统代理的出口也是 %s，和家宽出口相同——可能有别的 VPN/残留路由在接管整机，本程序没加全局路由", d["ip"])
-							} else {
-								logf("✅ 没全局：不读系统代理的出口是本机 %s，只有读系统代理的软件走家宽 %s", d["ip"], exit["ip"])
-							}
-						}
-					}
 				}
 				if perr != nil {
 					lastErr = fmt.Errorf("节点 %s 隧道起来但出口不通：%v", n.CountryShort, perr)
 					logf("✗ 出口验活不通：%v，换下一台", perr)
+					if n.IP == freePick {
+						pickFailed = true
+					}
 					kernel.stop("mihomo")
 					kernel.stop("openvpn")
 					continue
 				}
 				if !freeGlobal {
-					setSystemProxy(true, logf)
+					// 写系统代理与直连反验收尾并行：反验只作日志
+					// 明说，最多再等 2 秒，不拖住已验真的连接
+					proxyDone := make(chan struct{}, 1)
+					go func() { setSystemProxy(true, logf); proxyDone <- struct{}{} }()
+					select {
+					case dr := <-directCh:
+						if dr.err == nil {
+							if dr.out["ip"] == exit["ip"] {
+								logf("⚠️ 不读系统代理的出口也是 %s，和家宽出口相同——可能有别的 VPN/残留路由在接管整机，本程序没加全局路由", dr.out["ip"])
+							} else {
+								logf("✅ 没全局：不读系统代理的出口是本机 %s，只有读系统代理的软件走家宽 %s", dr.out["ip"], exit["ip"])
+							}
+						}
+					case <-time.After(2 * time.Second):
+						logf("（没全局反验还没回，不等它，出口已由经代理回读确认）")
+					}
+					<-proxyDone
 				}
 				st.mu.Lock()
 				st.Connected, st.Mode, st.Since, st.Country, st.ExitIP = true, "free", time.Now(), n.CountryShort, exit["ip"]
@@ -969,18 +1146,36 @@ func runConnect(ctx context.Context, logf, stagef func(string, ...any), req conn
 					modeNote = "全局模式"
 				}
 				notes = append(notes, "已连免费节点 "+n.CountryShort+"（"+via+"，"+modeNote+"）")
-				stagef("✅ 已连上：%s%s 出口 %s（%s）", flagEmoji(n.CountryShort), n.CountryShort, exit["ip"], via)
+				switch {
+				case prevFreeIP != "" && freePick != "" && freePick != prevFreeIP && n.IP == prevFreeIP:
+					stagef("%s", freeRestoreStage(pickLabel, prevLabel, exit["ip"], via))
+					notes = append(notes, "点选的节点没连上，已恢复原来节点")
+				case pickFailed && freePick != "" && n.IP != freePick:
+					stagef("%s", freeAutoSwapStage(pickLabel, flagEmoji(n.CountryShort)+n.CountryShort+" "+n.IP, exit["ip"], via))
+					notes = append(notes, "点选的节点没连上，自动换台连上")
+				default:
+					stagef("✅ 已连上：%s%s 出口 %s（%s）", flagEmoji(n.CountryShort), n.CountryShort, exit["ip"], via)
+				}
 				return map[string]any{"ok": true, "notes": notes, "exit_ip": exit["ip"], "country": n.CountryShort, "free_ip": n.IP}
 			}
-			if warp {
+			if warp && laterPhaseNeedsWarp(phases, phaseIdx) {
+				// 切换保活：后面恢复原节点还要走 WARP，进程不许停
+				logf("WARP 阶段换了 %d 台都没通，WARP 保持不关（恢复原节点还要用）", tried)
+			} else if warp {
 				notes = append(notes, "WARP前置阶段换台未通，回退直连再试")
 				logf("WARP 阶段换了 %d 台都没通，停 WARP 改直连", tried)
 				kernel.stop("usque")
 			}
 		}
-		stagef("❌ 免费节点都试完了没通（WARP 与直连两阶段都试过），看下面转发器记录和 openvpn/usque 日志")
+		failHead := "免费节点都试完了没通"
+		if prevFreeIP != "" && freePick != "" && freePick != prevFreeIP {
+			failHead = fmt.Sprintf("你点选的 %s 没连上，恢复原来节点 %s 也没成，现在是断开状态", pickLabel, prevLabel)
+		} else if freePick != "" {
+			failHead = fmt.Sprintf("你点选的 %s 没连上，自动换台也没通", pickLabel)
+		}
+		stagef("❌ %s（WARP 与直连都试过），看下面转发器记录和 openvpn/usque 日志", failHead)
 		return map[string]any{"ok": false,
-			"error": fmt.Sprint(lastErr) + "；转发器记录（WARP段成败）：" + kernel.forwarderLines(10) +
+			"error": failHead + "：" + fmt.Sprint(lastErr) + "；转发器记录（WARP段成败）：" + kernel.forwarderLines(10) +
 				"；usque日志：" + kernel.logTail("usque"),
 			"notes": notes}
 	}
@@ -1108,7 +1303,9 @@ func runConnect(ctx context.Context, logf, stagef func(string, ...any), req conn
 				logf("✗ 出口不通：%s，换下一个", hint)
 			} else {
 				lastErr = fmt.Errorf("%s · %s 出口不通：%v", cand.Group.displayName(), cand.Proxy.Name, err)
-				logf("✗ 出口不通，换下一个")
+				// 验活错误细节进日志 (2026-12-30 21:10 导入节点反馈)：
+				// 只报「出口不通」分不清节点死、协议参数不对还是被重置
+				logf("✗ 出口不通（%v），换下一个", err)
 			}
 			kernel.StopAll()
 			continue
@@ -1164,7 +1361,12 @@ func runConnect(ctx context.Context, logf, stagef func(string, ...any), req conn
 		return map[string]any{"ok": true, "notes": notes, "exit_ip": exit["ip"],
 			"country": exit["loc"], "selected": cand.Proxy.Name, "selected_group": cand.Group.ID}
 	}
-	logf("❌ 候选节点都试完了没通")
+	if req.Selected != "" {
+		// 手动点选只试一台是设计，但措辞要明说，免得以为整组都试过
+		logf("❌ 你点选的这台没通（手动点选只试这一台）。想让程序自动换台试，用「一键连最快」；这条订阅刚导入的话，先更新一次订阅再试")
+	} else {
+		logf("❌ 候选节点都试完了没通")
+	}
 	return map[string]any{"ok": false,
 		"error": fmt.Sprint(lastErr) + "；日志：" + kernel.logTail("mihomo"),
 		"notes": notes}
@@ -1299,7 +1501,7 @@ func apiDisconnect(w http.ResponseWriter, r *http.Request) {
 	st.TunEffective, st.TunDetail = false, ""
 	st.Health, st.HealthDetail = "", ""
 	st.mu.Unlock()
-	job.logfFor(job.gen)("⏹ 已断开：内核进程/虚拟网卡路由/系统代理全清，状态未连接")
+	job.clearProgress() // 断开立即清进度区，不显示上次已连上 (v0.6.20-beta)
 	jsonOut(w, map[string]any{"ok": true, "connected": false,
 		"detail": "✅ 已断开：内核/路由/系统代理已清，现在是直连"})
 }
@@ -1419,6 +1621,7 @@ func main() {
 						st.Connected, st.ExitIP, st.Country = false, "", ""
 						st.Health, st.HealthDetail = "", ""
 						st.mu.Unlock()
+						job.clearProgress()
 					case <-mQuit.ClickedCh:
 						stopKeepalive()
 						kernel.StopAll() // 杀内核子进程+关系统代理

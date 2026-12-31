@@ -17,6 +17,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 const ourProxyServer = "127.0.0.1:7890"
@@ -370,7 +371,11 @@ func healResidualProxyWith(store proxyStore, backupPath string, connected bool) 
 // v0.6.10：全路径日志回读进连接步骤日志。调用处有 logf 就传，
 // 没传（如 kernel.StopAll 内部关代理）用当前任务的日志通道，
 // 保证用户复制日志能看到浏览器代理写没写/恢复没恢复。
+var proxyMu sync.Mutex // 恢复与写入串行化：切换异步恢复不与新写入竞态写错
+
 func setSystemProxy(enable bool, logfs ...proxyLogger) string {
+	proxyMu.Lock()
+	defer proxyMu.Unlock()
 	if runtime.GOOS != "windows" {
 		return "非Windows跳过系统代理"
 	}

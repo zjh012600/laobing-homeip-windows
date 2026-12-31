@@ -235,6 +235,10 @@ func jobLaunchGen(gen int64, mode string, timeout time.Duration,
 				res = map[string]any{"ok": false, "error": "已取消连接", "cancelled": true}
 			}
 		}
+		if ctx.Err() == nil && (res == nil || res["ok"] != true) {
+			// 连接失败阶段大字明说没连上，不留最后一条试连/旧成功文案
+			job.setStageOnly(gen, "❌ 没连上，看下面日志定位")
+		}
 		cancel()
 		job.mu.Lock()
 		if job.gen == gen { // 已被取代的旧任务不许改新任务状态
@@ -244,6 +248,38 @@ func jobLaunchGen(gen int64, mode string, timeout time.Duration,
 		}
 		job.mu.Unlock()
 	}()
+}
+
+// clearProgress 断开后立即清进度区 (v0.6.20-beta)：旧版断开只清顶部
+// 状态，stage/lines/result 还挂着上次「✅ 已连上…出口 x」，删光配置
+// 也照样显示，与顶部「还没连上」自相矛盾 (2026-12-30 真机截图)。
+// gen 递增作废旧任务日志通道，迟到的行写不回来；启动说明保留，
+// 下次连接再带上，不丢残留代理自愈那行。
+func (j *connectJob) clearProgress() {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.gen++
+	j.running = false
+	j.mode = ""
+	j.stage = ""
+	j.lines = nil
+	j.result = nil
+	j.cancel = nil
+	j.started = time.Time{}
+	if len(j.startupNotes) > 0 {
+		j.startupCarried = false
+	}
+}
+
+// clearStaleSuccessProgress 未连接时清掉残留的成功文案：删组/删节点/
+// 切页时用，连接失败的日志留着供反馈，只清「✅ 已连上」这种假状态。
+func (j *connectJob) clearStaleSuccessProgress() {
+	j.mu.Lock()
+	stale := !j.running && len(j.stage) >= 3 && j.stage[:3] == "✅"
+	j.mu.Unlock()
+	if stale {
+		j.clearProgress()
+	}
 }
 
 // jobCancel 取消正在跑的连接：取消上下文 + 立刻杀内核解阻塞

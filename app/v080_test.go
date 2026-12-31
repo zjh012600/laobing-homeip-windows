@@ -12,8 +12,8 @@ import (
 // 修：已连接本地口 → 系统代理 → 直连依次试。
 
 func TestV080Version(t *testing.T) {
-	if version != "0.6.19" {
-		t.Errorf("version=%s want 0.6.19", version)
+	if version != "0.6.20" {
+		t.Errorf("version=%s want 0.6.20", version)
 	}
 }
 

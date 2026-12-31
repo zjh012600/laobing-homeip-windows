@@ -168,7 +168,7 @@ let mode='free', restored=false, conn={connected:false,mode:''}, busy=false;
 let jobMode='', jobGen=0, userTab=false;
 const modeName=m=>m=='free'?'免费连接':m=='server'?'服务器 / 导入':'设置';
 let groups=[], gfilter='all';
-let freeNodes=[], freeCurrent='', freeSelected='', freeLoaded=false;
+let freeNodes=[], freeCurrent='', freeSelected='', freeLoaded=false, switchLabel='';
 // 列表折叠状态 (v0.5.1)：免费默认展开(好发现)、换出口默认收起(次要)，之后记住上次并落盘
 let listOpen={free:true,exit:false};
 function saveListOpen(k,v){listOpen[k]=v;let o={};o[k]=v;fetch('/api/prefs',{method:'POST',body:JSON.stringify({ListOpen:o})})}
@@ -443,7 +443,7 @@ document.getElementById('stickyhint').textContent=
 function refreshStatusText(){let el=document.getElementById('status');if(!el)return;
 let node=conn.mode=='server'&&conn.selected?flagForName(conn.selected)+' '+esc(stripFlagEmoji(conn.selected)):
 conn.mode=='free'&&conn.country?(conn.country||'')+' '+cnName(conn.country)+'家宽节点':'';
-el.innerHTML=conn.health=='reconnecting'?'⚠️ 已掉线，正在自动重连…'+(node?' · '+node:''):conn.health=='dropped'?'❌ 已掉线，自动重连没成 · 点大圆按钮手动重连':conn.connected?
+el.innerHTML=switchLabel?'⏳ 正在切换到 '+esc(switchLabel)+' …':conn.health=='reconnecting'?'⚠️ 已掉线，正在自动重连…'+(node?' · '+node:''):conn.health=='dropped'?'❌ 已掉线，自动重连没成 · 点大圆按钮手动重连':conn.connected?
 '● 已连接 · '+modeName(conn.mode)+(node?' · '+node:'')+(conn.mode!=mode?'（在'+modeName(conn.mode)+'页）':''):
 busy&&jobMode?'⏳ 正在连'+modeName(jobMode)+' …':'还没连上 · 点左边大圆按钮开始'}
 async function refresh(){let s=await j('/api/status');conn=s;
@@ -461,7 +461,8 @@ if(!busy)j('/api/progress').then(p=>{if(p.running){busy=true;jobMode=p.mode;jobG
 else if((p.lines||[]).length){document.getElementById('progcard').style.display='';
 document.getElementById('progtitle').textContent=modeName(p.mode)+'连接进度';
 renderProgressLogs(p);
-document.getElementById('cancelbtn').style.display='none'}}).catch(()=>{});
+document.getElementById('cancelbtn').style.display='none'}
+else document.getElementById('progcard').style.display='none'}).catch(()=>{});
 if(!restored){restored=true;
 if(s.list_open)Object.assign(listOpen,s.list_open);
 let fb=document.getElementById('freebox');if(fb)fb.open=listOpen.free!==false;
@@ -480,7 +481,7 @@ btn.disabled=true;stat.textContent=force?'刷新中…（真拉一轮清单）':
 try{let d=await j('/api/nodes'+(force?'?refresh=1':''));
 if(!d.ok){stat.textContent='拉取失败 '+d.error;return}
 freeNodes=d.nodes||[];freeCurrent=d.free_current||freeCurrent;freeSelected=d.free_selected||freeSelected;
-stat.textContent='共 '+d.count+' 台，显示前 '+freeNodes.length+' 台 · 点一行连那台（WARP优先，不通自动换）· 本地探测仅供参考';
+stat.textContent='共 '+d.count+' 台，显示前 '+freeNodes.length+' 台 · 点一行连那台（WARP优先，不通自动换）· 预探活标✓可达的优先点';
 let fc=document.getElementById('freecount');if(fc)fc.textContent='（共 '+d.count+' 台，默认显示10行）';
 renderFree();probeFree()}catch(e){stat.textContent='拉取失败 '+e}
 finally{btn.disabled=false}}
@@ -491,14 +492,21 @@ document.getElementById('nodelist').innerHTML=(ex?freeNodes:freeNodes.slice(0,SH
 let cur=n.IP==freeCurrent&&conn.connected&&conn.mode=='free',sel=n.IP==freeSelected;
 return '<div class="sw row'+(cur?' cur':'')+(sel?' sel':'')+'" onclick="connectFree(\''+esc(n.IP)+'\')"><span>'+
 (cur?'● 当前已连 ':'👉 点我连接 ')+flag(n.CountryShort)+' '+cnName(n.CountryShort,n.Country)+' '+esc(n.IP)+
-'<br><small>评分'+n.Score+' · 节点ping '+n.Ping+'ms · 会话'+n.Sessions+' · 本地探测 <span id="flat-'+esc(n.IP)+'">测速中</span>'+
+'<br><small>评分'+n.Score+' · 节点ping '+n.Ping+'ms · 会话'+n.Sessions+' · 预探活 <span id="flat-'+esc(n.IP)+'">未测</span>'+
 (sel&&!cur?' · 已点选':'')+'</small></span></div>'}).join('')}
 async function probeFree(){if(!freeNodes.length)return;
 try{let d=await j('/api/free-latency',{method:'POST',body:JSON.stringify({IPs:freeNodes.map(n=>n.IP)})});
 freeNodes.forEach(n=>{let e=document.getElementById('flat-'+n.IP);if(!e)return;
 let ms=d.latency?d.latency[n.IP]:undefined;
-e.textContent=ms===undefined?'—':ms>=0?ms+'ms':'直连不通（走WARP仍可连）'})}catch(e){}}
-function connectFree(ip){if(busy)return;freeSelected=ip;renderFree();connect('free','','',ip)}
+e.textContent=ms===undefined?'未测':ms>=0?'✓可达 '+ms+'ms'+(d.via=='warp'?'（经WARP）':'（直连）'):(d.via=='warp'?'不可达（经WARP）':'直连不可达（连时走WARP仍可连）')})}catch(e){}}
+function connectFree(ip){if(busy){toast('正在连接中，等它连完或点取消再切换');return}
+let n=freeNodes.find(x=>x.IP==ip);let lbl=n?cnName(n.CountryShort,n.Country)+' '+ip:ip;
+switchLabel=(conn.connected&&conn.mode=='free'&&freeCurrent&&freeCurrent!=ip)?lbl+'（连不上恢复原来节点）':lbl;
+freeSelected=ip;renderFree();refreshStatusText();
+let card=document.getElementById('progcard');card.style.display='';
+document.getElementById('progtitle').textContent='免费连接连接进度';
+document.getElementById('progstage').textContent='⏳ 正在切换到你点选的节点 '+lbl+'…';
+connect('free','','',ip)}
 async function pair(){let d=await j('/api/pair',{method:'POST',body:JSON.stringify({URL:document.getElementById('sub').value})});
 if(d.ok){document.getElementById('sub').value='';
 document.getElementById('pairres').textContent='✅ 配对成功，已存为一组「'+d.name+'」（'+d.count+' 个节点），去「服务器 / 导入」页点节点连接';
@@ -546,7 +554,7 @@ modeName(p.mode)+'连接进度（已等 '+(p.elapsed_sec||0)+' 秒，每步都�
 modeName(p.mode)+'连接进度';
 renderProgressLogs(p);
 document.getElementById('cancelbtn').style.display=p.running?'':'none';
-if(!p.running){polling=false;busy=false;let doneMode=p.mode;jobMode='';renderBig();refreshStatusText();
+if(!p.running){polling=false;busy=false;switchLabel='';let doneMode=p.mode;jobMode='';renderBig();refreshStatusText();
 // 旧模式任务的结果不弹到新页面上 (切页已取消的更不弹)
 if(doneMode==mode&&p.result&&!p.result.ok&&!p.result.cancelled){
 ['progbox','fwdbox','kernbox'].forEach(id=>{let e=document.getElementById(id);if(e)e.open=true});
