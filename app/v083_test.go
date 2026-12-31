@@ -73,8 +73,8 @@ func TestFailedJobStageSaysNotConnected(t *testing.T) {
 }
 
 func TestDisconnectClearsProgressWiring(t *testing.T) {
-	if version != "0.6.20" {
-		t.Fatalf("version=%s want 0.6.20", version)
+	if version != "0.6.21" {
+		t.Fatalf("version=%s want 0.6.21", version)
 	}
 	// 前端无进度行隐藏进度卡，断开后不留空卡/旧文案
 	if !strings.Contains(uiHTML, "else document.getElementById('progcard').style.display='none'") {

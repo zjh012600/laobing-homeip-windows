@@ -204,26 +204,53 @@ func parseClashYAML(raw string) ([]Proxy, int, bool) {
 
 // fetchSubscription 拉通用订阅：带 Clash UA，很多机场按 UA 决定返回格式。
 // 响应头一并返回，组名从 profile-title / 文件名里取。
+// 出站依次试 已连接的本地代理口 → 系统代理 → 直连 (与检查更新同候选，
+// v0.6.21-beta)：代理开着时直连拉不到订阅是老王/Wendy 两条反馈的同层问题；
+// 某条路网络错误或非 2xx 就换下一条，全失败返回最后的错误。
 func fetchSubscription(link string) (string, http.Header, error) {
-	req, err := http.NewRequest("GET", link, nil)
-	if err != nil {
-		return "", nil, err
+	var lastErr error
+	for _, cand := range updateProxyCandidates() {
+		tr := &http.Transport{Proxy: http.ProxyFromEnvironment}
+		if cand != nil {
+			tr.Proxy = http.ProxyURL(cand)
+		}
+		client := &http.Client{Timeout: 10 * time.Second, Transport: tr}
+		req, err := http.NewRequest("GET", link, nil)
+		if err != nil {
+			return "", nil, err
+		}
+		req.Header.Set("User-Agent", "clash.meta")
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		b, readErr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		resp.Body.Close()
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+		if resp.StatusCode >= 400 {
+			lastErr = fmt.Errorf("订阅地址返回 HTTP %d，检查链接是不是复制完整了", resp.StatusCode)
+			continue
+		}
+		return string(b), resp.Header, nil
 	}
-	req.Header.Set("User-Agent", "clash.meta")
-	client := &http.Client{Timeout: 20 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", nil, err
+	return "", nil, lastErr
+}
+
+// friendlyFetchError 把拉订阅的原始错误翻成大白话 (v0.6.21-beta)：
+// 证书类错误最常见于自家面板自签/过期证书，用户看不懂 x509 原文。
+func friendlyFetchError(err error) string {
+	if err == nil {
+		return ""
 	}
-	defer resp.Body.Close()
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if err != nil {
-		return "", nil, err
+	s := err.Error()
+	if strings.Contains(s, "x509") || strings.Contains(s, "certificate") {
+		return "证书校验没过（面板证书自签、过期或域名对不上都会这样）：" + s
 	}
-	if resp.StatusCode >= 400 {
-		return "", nil, fmt.Errorf("订阅地址返回 HTTP %d，检查链接是不是复制完整了", resp.StatusCode)
-	}
-	return string(b), resp.Header, nil
+	return s
 }
 
 // subscriptionName 组名：profile-title (常为 base64: 前缀) > 下载文件名 > 域名
@@ -317,13 +344,27 @@ func importText(text string) (importResult, error) {
 			return importResult{Label: subscriptionName(header, u.Host), Kind: "import",
 				Domain: u.Host, Stored: link, Proxies: proxies, Skipped: skipped}, nil
 		}
-		// 当 http/https 代理单节点链接再试 (http://user:pass@host:port#名字)
-		if p, ok := parseLink(link); ok {
-			return importResult{Label: p.Name, Kind: "import", Domain: p.Server,
-				Proxies: []Proxy{p}}, nil
+		// 自家面板订阅短链拉不到/认不出节点就明说，绝不把链接本身
+		// 当 http 代理节点导入 (v0.6.21-beta，Wendy 反馈：只出 1 个
+		// http 假节点，连它等于拿面板网页当代理，面板回 501)。
+		if subLinkRe.MatchString(link) {
+			if ferr != nil {
+				return importResult{}, fmt.Errorf("服务器订阅没拉下来：%s。先确认浏览器能打开面板、面板证书没警告；还不行就打开面板「节点订阅」区，复制「订阅原文（base64）」整段粘贴到这里导入", friendlyFetchError(ferr))
+			}
+			return importResult{Skipped: skipped}, fmt.Errorf("服务器订阅拉下来了但没认出节点，检查面板里协议是不是都关了，或复制面板「订阅原文（base64）」整段粘贴到这里导入")
+		}
+		// 当 http/https 代理单节点链接再试 (http://user:pass@host:port#名字)。
+		// 带路径/查询串的链接是订阅地址不是代理节点，拉不到就报错，
+		// 同样不生成假 http 节点。
+		if u, uerr := url.Parse(link); uerr == nil &&
+			(u.Path == "" || u.Path == "/") && u.RawQuery == "" {
+			if p, ok := parseLink(link); ok {
+				return importResult{Label: p.Name, Kind: "import", Domain: p.Server,
+					Proxies: []Proxy{p}}, nil
+			}
 		}
 		if ferr != nil {
-			return importResult{}, fmt.Errorf("链接拉取失败，检查是不是复制了订阅链接：%v", ferr)
+			return importResult{}, fmt.Errorf("链接拉取失败，检查是不是复制了订阅链接：%s", friendlyFetchError(ferr))
 		}
 		return importResult{Skipped: skipped}, fmt.Errorf("订阅里没认出节点，换个链接试试")
 	}

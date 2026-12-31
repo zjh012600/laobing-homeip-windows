@@ -32,7 +32,7 @@ var iconICO []byte
 //go:embed icon.png
 var iconPNG []byte
 
-const version = "0.6.20"
+const version = "0.6.21"
 const listen = "127.0.0.1:18089"
 
 type State struct {
@@ -478,7 +478,7 @@ func refreshOneGroup(id string) refreshResult {
 	var imp importResult
 	var err error
 	if ferr != nil {
-		err = ferr
+		err = fmt.Errorf("%s", friendlyFetchError(ferr))
 	} else {
 		proxies, skipped := parseAnySubscription(body)
 		if len(proxies) == 0 {
